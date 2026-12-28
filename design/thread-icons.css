@@ -1,0 +1,35 @@
+/* Thread icons. Loops run only while he works. --d keeps neighbours out of step, --k is the slow motion switch. */
+.orb g, .orb path, .orb circle, .orb rect { transform-origin: 12px 12px; }
+.l-carve { stroke-dasharray: 100 100; animation: o-carve calc(2.4s * var(--k)) cubic-bezier(0.45, 0, 0.55, 1) var(--d) infinite; }
+@keyframes o-carve { 0% { stroke-dashoffset: 100; } 45%, 55% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: -100; } }
+/* One roll each way per carving: right while it cuts, left while it polishes */
+.l-roll { animation: o-roll calc(1.2s * var(--k)) cubic-bezier(0.45, 0, 0.55, 1) var(--d) infinite alternate; }
+.l-rock { animation: o-rock calc(1.2s * var(--k)) cubic-bezier(0.45, 0, 0.55, 1) var(--d) infinite alternate; }
+@keyframes o-roll { from { transform: rotate(-65deg); } to { transform: rotate(65deg); } }
+@keyframes o-rock { from { transform: translateX(-2px); } to { transform: translateX(2px); } }
+
+/* A new color is carved in */
+.moved { --t: calc(420ms * var(--k)); --e: cubic-bezier(0.23, 1, 0.32, 1); }
+.c-late { animation: o-late var(--t) linear backwards; }
+@keyframes o-late { 0%, 80% { opacity: 0; } }
+.c-carve { stroke-dasharray: 100 100; animation: o-line var(--t) linear backwards; }
+@keyframes o-line { from { stroke-dashoffset: 100; } }
+.c-over { animation: o-over var(--t) var(--e) backwards; }
+@keyframes o-over { from { transform: rotate(-360deg); } }
+@keyframes o-show { from { opacity: 0; } }
+
+/* Then a gesture for what the status means */
+.moved .face { animation: o-show calc(60ms * var(--k)) linear calc(260ms * var(--k)) backwards; }
+.moved .crack { stroke-dasharray: 100 100; animation: o-line calc(360ms * var(--k)) cubic-bezier(0.45, 0, 0.55, 1) calc(260ms * var(--k)) backwards; }
+.to-asks .body { animation: o-knock calc(560ms * var(--k)) ease-out calc(220ms * var(--k)); }
+@keyframes o-knock { 20% { transform: translateY(-4px); } 45% { transform: none; } 65% { transform: translateY(-2.5px); } 100% { transform: none; } }
+.to-stuck .body { animation: o-shake calc(420ms * var(--k)) linear calc(220ms * var(--k)); }
+@keyframes o-shake { 15%, 55% { transform: translateX(-1.8px); } 35%, 75% { transform: translateX(1.8px); } 100% { transform: none; } }
+.to-lost .body { animation: o-jolt calc(360ms * var(--k)) ease-out calc(240ms * var(--k)); }
+@keyframes o-jolt { 20% { transform: rotate(-12deg) scale(1.06); } 50% { transform: rotate(6deg); } }
+.halo { opacity: 0; animation: o-halo calc(620ms * var(--k)) var(--e) calc(220ms * var(--k)); }
+@keyframes o-halo { from { opacity: 1; } to { opacity: 0; transform: scale(1.55); } }
+.to-asleep .body { animation: o-sink calc(700ms * var(--k)) var(--e); }
+@keyframes o-sink { 40% { transform: translateY(1.5px) scale(0.93); } }
+
+@media (prefers-reduced-motion: reduce) { .orb * { animation: none !important; } }

@@ -1,0 +1,88 @@
+:root, .dark {
+  color-scheme: dark;
+  --radius: 0rem;
+
+  /* shadcn/ui tokens */
+  --background: #191919;
+  --foreground: #f2f1ec;
+  --card: #222222;
+  --card-foreground: #f2f1ec;
+  --popover: #222222;
+  --popover-foreground: #f2f1ec;
+  --primary: #bd7652;
+  --primary-foreground: #191919;
+  --secondary: #343433;
+  --secondary-foreground: #f2f1ec;
+  --muted: #222222;
+  --muted-foreground: #b4b1a9;
+  --accent: #343433; /* shadcn's hover surface, not the brand color */
+  --accent-foreground: #f2f1ec;
+  --destructive: #d67a80;
+  --border: #42423f;
+  --input: #706e67;
+  --ring: #bd7652;
+
+  /* Orb fill and plate for each status */
+  --orb-working: #a5a198;
+  --orb-needs-you: #c77d58;
+  --orb-stuck: #c0686f;
+  --orb-lost: #45292c;
+  --orb-done: #86a58e;
+  --orb-asleep: #2c2c2b;
+  --plate-working: #2d2c2a;
+  --plate-needs-you: #4a352a;
+  --plate-stuck: #45292c;
+  --plate-done: #2f3a32;
+  --plate-asleep: #1f1f1f;
+
+  /* Code changes and the road */
+  --diff-add: #26352b;
+  --diff-delete: #40292a;
+  --road: #ceccc5;
+}
+
+@theme inline {
+  /* Load the fonts with next/font and give them these variable names */
+  --font-serif: var(--font-literata), Georgia, serif;
+  --font-sans: var(--font-geist), system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), monospace;
+
+  --color-orb-working: var(--orb-working);
+  --color-orb-needs-you: var(--orb-needs-you);
+  --color-orb-stuck: var(--orb-stuck);
+  --color-orb-lost: var(--orb-lost);
+  --color-orb-done: var(--orb-done);
+  --color-orb-asleep: var(--orb-asleep);
+  --color-plate-working: var(--plate-working);
+  --color-plate-needs-you: var(--plate-needs-you);
+  --color-plate-stuck: var(--plate-stuck);
+  --color-plate-done: var(--plate-done);
+  --color-plate-asleep: var(--plate-asleep);
+  --color-diff-add: var(--diff-add);
+  --color-diff-delete: var(--diff-delete);
+  --color-road: var(--road);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.2, 1);
+  --animate-message: message 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  --animate-hop: hop 260ms steps(4);
+  --animate-walk: walk 640ms steps(1) infinite;
+
+  @keyframes message {
+    from { opacity: 0; transform: translateY(6px); }
+  }
+  @keyframes hop {
+    from { transform: translateY(-14px) rotate(-5deg); }
+  }
+  @keyframes walk {
+    0% { transform: rotate(-3deg); }
+    50% { transform: rotate(4deg) translateY(-2px); }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
