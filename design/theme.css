@@ -1,6 +1,6 @@
 :root, .dark {
   color-scheme: dark;
-  --radius: 0rem;
+  --radius: 0.875rem;
 
   /* shadcn/ui tokens */
   --background: #191919;

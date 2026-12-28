@@ -1,0 +1,44 @@
+name: Dominion
+options:
+  createIntermediateGroups: true
+  deploymentTarget: { iOS: "26.0", macOS: "26.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  Dominion:
+    type: application
+    platform: auto
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - Dominion
+      - ../agent/Sources/Threads.swift
+      - { path: ../../design/art, buildPhase: resources }
+    info:
+      path: Info.plist
+      properties:
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+        NSLocalNetworkUsageDescription: Dominion connects to the agent on your Mac.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.dominion.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        TARGETED_DEVICE_FAMILY: "1,2"
+  DominionUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{ target: Dominion }]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: dev.dominion.app.uitests } }
+schemes:
+  Dominion:
+    build: { targets: { Dominion: all, DominionUITests: [test] } }
+    test: { targets: [DominionUITests] }
