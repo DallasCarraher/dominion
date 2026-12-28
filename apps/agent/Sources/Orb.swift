@@ -1,0 +1,136 @@
+import Foundation
+
+struct Failure: Error {
+    let title: String, detail: String
+    var lost = false
+}
+
+struct Output: Sendable {
+    let code: Int32, data: Data, errors: String
+    var text: String { String(decoding: data, as: UTF8.self) }
+}
+
+// Runs a program on the Mac. Files stand in for pipes, so a chatty program can never block on us.
+func execute(_ command: [String], input: Data? = nil) async throws -> Output {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "dominion-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: folder) }
+    func file(_ name: String, _ data: Data = Data()) throws -> URL {
+        let url = folder.appending(path: name)
+        try data.write(to: url)
+        return url
+    }
+    let out = try file("out"), err = try file("err")
+    let process = Process()
+    process.executableURL = URL(filePath: "/usr/bin/env")
+    process.arguments = command
+    process.standardInput = try input.map { try FileHandle(forReadingFrom: file("in", $0)) } ?? FileHandle.nullDevice
+    process.standardOutput = try FileHandle(forWritingTo: out)
+    process.standardError = try FileHandle(forWritingTo: err)
+
+    try Task.checkCancellation()
+    let code: Int32 = try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { done in
+            process.terminationHandler = { done.resume(returning: $0.terminationStatus) }
+            do { try process.run() } catch { process.terminationHandler = nil; done.resume(throwing: error) }
+            if Task.isCancelled, process.isRunning { process.terminate() }
+        }
+    } onCancel: {
+        if process.isRunning { process.terminate() }
+    }
+    try Task.checkCancellation()
+    return Output(code: code, data: try Data(contentsOf: out), errors: String(decoding: try Data(contentsOf: err), as: UTF8.self))
+}
+
+// One container with its own copy of the repository. Nothing on the Mac is mounted into it, and Git on the Mac never
+// runs inside a folder the agent can write to: code goes in and comes out as a Git bundle.
+struct Orb: Sendable {
+    let runtime: [String] // ["container"], or ["docker", "container"], which takes the same commands
+    let image: String
+    let name: String
+
+    func create(from bundle: Data, branch: String, author: (name: String, email: String)) async throws {
+        let made = try await execute(runtime + ["run", "-d", "--name", name, "--memory", "4g", image, "sleep", "infinity"])
+        guard made.code == 0 else { throw Failure(title: "The orb did not start.", detail: made.errors.lastLines) }
+        try await must(#"""
+            cat > /tmp/repo.bundle && git init -q /work && cd /work && git fetch -q /tmp/repo.bundle HEAD &&
+            git checkout -q -b "$1" FETCH_HEAD && rm /tmp/repo.bundle && git config user.name "$2" && git config user.email "$3"
+            """#, [branch, author.name, author.email], input: bundle, folder: "/", or: "The code could not be copied into the orb.")
+    }
+
+    // Starts a sleeping orb, and tells a missing one apart from a container service that is off
+    func wake() async throws {
+        if try await execute(runtime + ["exec", name, "true"]).code == 0 { return }
+        let started = try await execute(runtime + ["start", name])
+        if started.code == 0 { return }
+        let list = try await execute(runtime + ["ls", "-a"])
+        guard list.code == 0 else { throw Failure(title: "Containers are not running on this Mac.", detail: "Run “container system start” in Terminal, then try again.") }
+        if !list.text.contains(name) { throw Failure(title: "This orb is gone and cannot be restarted.", detail: "", lost: true) }
+        throw Failure(title: "The orb did not wake.", detail: started.errors.lastLines)
+    }
+
+    func sleep() async { _ = try? await execute(runtime + ["stop", "-t", "1", name]) }
+    func remove() async { _ = try? await execute(runtime + ["rm", "-f", name]) }
+
+    // Arguments travel apart from the script, so a file name is never read as code
+    func script(_ body: String, _ arguments: [String] = [], input: Data? = nil, folder: String = "/work") async throws -> Output {
+        try await execute(runtime + ["exec"] + (input == nil ? [] : ["-i"]) + ["-w", folder, name, "bash", "-c", body, "orb"] + arguments, input: input)
+    }
+    @discardableResult
+    func must(_ body: String, _ arguments: [String] = [], input: Data? = nil, folder: String = "/work", or title: String) async throws -> Output {
+        let output = try await script(body, arguments, input: input, folder: folder)
+        guard output.code == 0 else { throw Failure(title: title, detail: output.errors.lastLines) }
+        return output
+    }
+
+    // Output goes through a file, so a server left running in the background does not hold the command open
+    func shell(_ command: String, seconds: Int) async throws -> Output {
+        try await script(#"""
+            f=$(mktemp); timeout -k 5 "$1" bash -c "$2" >"$f" 2>&1 </dev/null; code=$?; size=$(wc -c <"$f")
+            if [ "$size" -gt 30000 ]; then head -c 10000 "$f"; printf '\n[%s bytes left out]\n' $((size - 30000)); tail -c 20000 "$f"; else cat "$f"; fi
+            rm -f "$f"; exit $code
+            """#, [String(seconds), command])
+    }
+
+    func changes(since base: String) async throws -> [Edit] {
+        let output = try await must(#"git add -A -N . && git -c core.quotePath=false diff --no-color --no-ext-diff "$1""#, [base], or: "The changes could not be read.")
+        return parse(diff: output.text)
+    }
+
+    // Commits what is there and returns the branch as a bundle
+    func save(_ message: String) async throws -> Data {
+        try await must(#"""
+            { git add -A && { git diff --cached --quiet || git commit -q --no-verify -m "$1"; }; } >&2 && git bundle create -q /tmp/save.bundle HEAD >&2 && cat /tmp/save.bundle
+            """#, [message], or: "The work could not be saved.").data
+    }
+}
+
+func parse(diff: String) -> [Edit] {
+    var edits: [Edit] = [], file = "", verb = "Edited", lines: [Substring] = [], body = false
+    func close() { if !file.isEmpty { edits.append(Edit(verb: verb, file: file, diff: lines.joined(separator: "\n"))) } }
+    for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+        if line.hasPrefix("diff --git ") {
+            close()
+            file = line.range(of: " b/", options: .backwards).map { String(line[$0.upperBound...]) } ?? "file"
+            verb = "Edited"; lines = []; body = false
+        } else if body || line.hasPrefix("@@") {
+            body = true
+            if !line.hasPrefix("@@"), !line.hasPrefix("\\") { lines.append(line) } else if line.hasPrefix("@@"), !lines.isEmpty { lines.append(" ⋯") }
+        } else if line.hasPrefix("new file") { verb = "Wrote" }
+        else if line.hasPrefix("--- ") || line.hasPrefix("+++ ") {
+            // Clearer than the header when a name has spaces. Git quotes names that hold quotes or backslashes.
+            var name = line.dropFirst(4).split(separator: "\t").first.map(String.init) ?? ""
+            if name.hasPrefix("\"") { name = (try? JSONDecoder().decode(String.self, from: Data(name.utf8))) ?? name }
+            if name != "/dev/null" { file = String(name.dropFirst(2)) }
+        }
+        else if line.hasPrefix("deleted file") { verb = "Deleted" }
+        else if line.hasPrefix("Binary files") { lines = [" Binary file"] }
+    }
+    if lines.last == "" { lines.removeLast() }
+    close()
+    return edits
+}
+
+extension String {
+    var lastLines: String { split(separator: "\n").suffix(3).joined(separator: "\n") }
+}
