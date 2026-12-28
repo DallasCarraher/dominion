@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "The main window may be dragged by its header. Nothing else is allowed yet.",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
+}

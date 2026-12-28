@@ -1,0 +1,10 @@
+{
+  "name": "dominion",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @dominion/desktop dev",
+    "app": "pnpm --filter @dominion/desktop tauri dev",
+    "check": "pnpm -r check"
+  }
+}

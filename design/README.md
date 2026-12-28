@@ -19,8 +19,8 @@ Six originals (`ask`, `done`, `sleep`, `wake`, `orb`, `night`) predate the gray 
 
 `theme.css` is the shadcn/ui theme for Tailwind 4.
 
-`thread-icons.js` and `thread-icons.css` are the sidebar orb. Add `CLIP` to the page once, then call `setOrb(element, status, n, previousStatus)` whenever a status changes. `n` is the thread's position, which keeps neighboring orbs out of step. The CSS needs `--k: 1` on `:root`; a larger number slows the motion down. The statuses are `waking`, `working`, `asks` (Needs you), `stuck`, `lost`, `done` and `asleep`.
+`thread-icons.js` (an ES module) and `thread-icons.css` are the sidebar orb. Add `CLIP` to the page once, then call `setOrb(element, status, n, previousStatus)` whenever a status changes. `n` is the thread's position, which keeps neighboring orbs out of step. The CSS needs `--k: 1` on `:root`; a larger number slows the motion down. The statuses are `waking`, `working`, `asks` (Needs you), `stuck`, `lost`, `done` and `asleep`.
 
-`logos/logo.svg` is the hat and orb with the name, and `logos/mark.svg` is the hat and orb alone. Both are for dark backgrounds, because the face is see-through. On light backgrounds use `logo-on-light.svg` and `mark-on-light.svg`, where the face is filled in. The name is outlined from Young Serif, from Google Fonts.
+`logos/app-icon.svg` is the Mac app icon. `logos/logo.svg` is the hat and orb with the name, and `logos/mark.svg` is the hat and orb alone. Both are for dark backgrounds, because the face is see-through. On light backgrounds use `logo-on-light.svg` and `mark-on-light.svg`, where the face is filled in. The name is outlined from Young Serif, from Google Fonts.
 
 Rules for the logo, color, type, motion and the wizard are in the [style guide](https://ampcode.com/artifacts/dominion-style-guide-18e7daea-cd96-4c9e-9307-eed8f13f55c9). The [mockups](https://ampcode.com/artifacts/dominion-mockups-40a7a274-e53f-49ba-ac5c-7f100b94010e) show everything in place.

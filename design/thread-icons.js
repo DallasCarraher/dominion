@@ -29,3 +29,5 @@ function setOrb(el, ...args) {
 	const by = was - offset(el), slow = parseFloat(getComputedStyle(el).getPropertyValue('--k')) || 1
 	if (by) el.querySelector('.settle').animate([{ transform: `translateX(${by}px)` }, { transform: 'none' }], { duration: 300 * slow, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' })
 }
+
+export { CLIP, setOrb }
