@@ -131,7 +131,7 @@ enum Saved {
 }
 #else
 enum Saved {
-    private static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "dev.dominion.app", kSecAttrAccount: "agent"]
+    private static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.dallascarraher.agent", kSecAttrAccount: "agent"]
 
     static func read() -> (address: String, code: String)? {
         var found: CFTypeRef?
