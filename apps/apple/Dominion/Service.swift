@@ -32,6 +32,7 @@ import SwiftUI
     @ObservationIgnored private var feed: Task<Void, Never>?
 
     init(address: URL, code: String) { self.address = address; self.code = code }
+    var isLocal: Bool { address.host() == "127.0.0.1" }
 
     static func url(_ text: String) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -120,29 +121,26 @@ import SwiftUI
 }
 
 // The address and code to reconnect with
-#if os(macOS)
-// The agent on this Mac leaves its code in a file only this user can read, so nothing secret is stored twice
 enum Saved {
-    static var local: String { (try? String(contentsOf: .applicationSupportDirectory.appending(path: "Dominion/code"), encoding: .utf8)) ?? "" }
-
-    static func read() -> (address: String, code: String)? { UserDefaults.standard.string(forKey: "address").map { ($0, local) } }
-    static func write(_ address: String, _ code: String) { if code == local { UserDefaults.standard.set(address, forKey: "address") } }
-    static func clear() { UserDefaults.standard.removeObject(forKey: "address") }
-}
-#else
-enum Saved {
-    private static let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.dallascarraher.agent", kSecAttrAccount: "agent"]
-
     static func read() -> (address: String, code: String)? {
-        var found: CFTypeRef?
-        guard SecItemCopyMatching(item.merging([kSecReturnData: true]) { $1 } as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return nil }
-        let parts = String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+        let parts = Keychain.read("agent")?.split(separator: "\n").map(String.init) ?? []
         return parts.count == 2 ? (parts[0], parts[1]) : nil
     }
-    static func write(_ address: String, _ code: String) {
-        clear()
-        SecItemAdd(item.merging([kSecValueData: Data("\(address)\n\(code)".utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { $1 } as CFDictionary, nil)
-    }
-    static func clear() { SecItemDelete(item as CFDictionary) }
+    static func write(_ address: String, _ code: String) { Keychain.write("agent", "\(address)\n\(code)") }
+    static func clear() { Keychain.clear("agent") }
 }
-#endif
+
+enum Keychain {
+    private static func item(_ name: String) -> [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: "com.dallascarraher.agent", kSecAttrAccount: name] }
+
+    static func read(_ name: String) -> String? {
+        var found: CFTypeRef?
+        guard SecItemCopyMatching(item(name).merging([kSecReturnData: true]) { $1 } as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+    @discardableResult static func write(_ name: String, _ value: String) -> Bool {
+        clear(name)
+        return SecItemAdd(item(name).merging([kSecValueData: Data(value.utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { $1 } as CFDictionary, nil) == errSecSuccess
+    }
+    static func clear(_ name: String) { SecItemDelete(item(name) as CFDictionary) }
+}

@@ -43,7 +43,8 @@ extension JSON: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, Express
 
 // Claude's Messages API. Blocks are kept as they came, because thinking blocks must go back unchanged.
 struct Model: Sendable {
-    let key: String, address: String
+    var key: String
+    let address: String
     private static let client = {
         var setup = HTTPClient.Configuration(timeout: .init(connect: .seconds(10), read: .minutes(5)))
         setup.connectionPool.retryConnectionEstablishment = false // or it retries in silence until the whole request times out

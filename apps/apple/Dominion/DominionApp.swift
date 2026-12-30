@@ -2,20 +2,25 @@ import SwiftUI
 
 @main struct DominionApp: App {
     init() { Typeface.register() }
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor private var delegate: Delegate
+    #endif
 
     var body: some Scene {
         #if os(macOS)
         Window("Dominion", id: "main") {
             root.frame(minWidth: 900, minHeight: 600).toolbar(removing: .title).toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
-            .defaultSize(width: 1360, height: 860)
+            .defaultSize(width: min(1360, NSScreen.main?.visibleFrame.width ?? 1360), height: 860)
             .commands { SidebarCommands(); InspectorCommands() }
+        Settings { styled(Preparation()) }
         #else
         WindowGroup { root }
         #endif
     }
-    private var root: some View {
-        Root().font(.face(.sans, 15)).foregroundStyle(Color.ink).preferredColorScheme(.dark)
+    private var root: some View { styled(Root()) }
+    private func styled(_ view: some View) -> some View {
+        view.font(.face(.sans, 15)).foregroundStyle(Color.ink).preferredColorScheme(.dark)
     }
 }
 
@@ -25,24 +30,29 @@ struct Root: View {
     @State private var service: Service?
     @State private var opened: CGFloat = 0
     @State private var arrived = false
+    @State private var link: URL?
 
     var body: some View {
         ZStack {
             if let service {
-                Client { service.close(); Saved.clear(); self.service = nil; arrived = false; opened = 0 }.environment(service)
+                Client(signOut: leave).environment(service)
             }
             if !arrived {
                 GeometryReader { space in
                     let scene = NightScene(size: space.size)
-                    Login(scene: scene, enter: enter).clipShape(Opening(center: scene.lantern, progress: opened), style: FillStyle(eoFill: true))
+                    Login(scene: scene, link: link, enter: enter).clipShape(Opening(center: scene.lantern, progress: opened), style: FillStyle(eoFill: true))
                 }
                 .ignoresSafeArea(.container)
                 .allowsHitTesting(service == nil)
             }
         }
         .background(Color.ground, ignoresSafeAreaEdges: .all)
+        #if os(iOS)
+        .onOpenURL { if service != nil { leave() }; link = $0 } // the code a Mac shows
+        #endif
     }
 
+    private func leave() { service?.close(); Saved.clear(); service = nil; arrived = false; opened = 0; link = nil }
     private func enter(_ service: Service) {
         self.service = service
         if calm { opened = 1; arrived = true; return }
@@ -74,11 +84,16 @@ struct NightScene {
 }
 
 struct Login: View {
-    let scene: NightScene, enter: (Service) -> Void
-    @State private var address = "127.0.0.1:4242"
+    let scene: NightScene, link: URL?, enter: (Service) -> Void
+    @State private var address = ""
     @State private var code = ""
     @State private var trouble: String?
     @State private var connecting = false
+    @State private var attempt: Task<Void, Never>?
+    @State private var typing = Metric.touch // a Mac runs its own agent unless you type another address
+    #if os(macOS)
+    @State private var preparing = false
+    #endif
     @FocusState private var field: Int?
 
     var body: some View {
@@ -101,13 +116,21 @@ struct Login: View {
         }
         .clipped()
         .onAppear {
-            if let saved = Saved.read() { (address, code) = saved; connect(); return }
+            if link != nil { return }
+            if let saved = Saved.read() { (address, code) = saved; typing = true; connect(); return }
             #if os(macOS)
-            code = Saved.local
-            #else
-            address = ""
+            if Host.shared.ready { host() }
             #endif
         }
+        // Fills in the form and waits for you, because any web page can open a link
+        .onChange(of: link, initial: true) {
+            guard let link, let parts = URLComponents(url: link, resolvingAgainstBaseURL: false), let host = parts.host, let given = parts.queryItems?.first(where: { $0.name == "code" })?.value else { return }
+            attempt?.cancel()
+            address = "\(host):\(parts.port ?? 4242)"; code = given; trouble = nil; connecting = false
+        }
+        #if os(macOS)
+        .sheet(isPresented: $preparing) { Preparation(start: host) }
+        #endif
     }
 
     @ViewBuilder private var title: some View {
@@ -116,12 +139,17 @@ struct Login: View {
     }
     private var form: some View {
         VStack(alignment: .leading, spacing: 10) {
-            GlassEffectContainer(spacing: 10) {
-                VStack(spacing: 10) { input("Your Mac’s address", $address, 0); input("Code", $code, 1) }
+            if typing {
+                GlassEffectContainer(spacing: 10) {
+                    VStack(spacing: 10) { input("Your Mac’s address", $address, 0); input("Code", $code, 1) }
+                }
             }
             if let trouble { Label(trouble, systemImage: "exclamationmark.circle").font(.face(.sans, 14)).padding(.horizontal, 18).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).glassEffect(.regular.tint(.rose.opacity(0.35)), in: .rect(cornerRadius: Metric.card)) }
-            Button(action: connect) { Text(connecting ? "Connecting…" : "Connect").frame(maxWidth: .infinity).foregroundStyle(Color.ground) }.glass(primary: true).disabled(connecting)
+            Button(action: begin) { Text(connecting ? "Connecting…" : typing ? "Connect" : "Start on this Mac").frame(maxWidth: .infinity).foregroundStyle(Color.ground) }.glass(primary: true).disabled(connecting)
             Button { enter(Demo()) } label: { Text("Look around the demo").frame(maxWidth: .infinity) }.glass()
+            #if os(macOS)
+            Button(typing ? "Use this Mac" : "Use an agent on another Mac") { typing.toggle(); trouble = nil }.buttonStyle(.plain).font(.face(.sans, 14)).shadow(color: .ground, radius: 5).frame(maxWidth: .infinity).disabled(connecting)
+            #endif
         }
         .font(.face(.sansMedium, 16)).controlSize(Metric.touch ? .large : .extraLarge).buttonBorderShape(.capsule)
     }
@@ -137,13 +165,36 @@ struct Login: View {
     }
 
     private func connect() {
-        guard let url = Remote.url(address), !code.isEmpty else { trouble = "Enter the address and code your agent printed."; return }
+        guard let url = Remote.url(address), !code.isEmpty else { trouble = "Enter the address and code your Mac shows."; return }
         let remote = Remote(address: url, code: code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        connecting = true; trouble = nil; field = nil
-        Task {
-            defer { connecting = false }
-            do { try await remote.connect(); Saved.write(address, code); enter(remote) }
-            catch { trouble = (error as? Remote.Refused)?.errorDescription ?? "No answer from \(address). Check that the agent is running." }
+        open {
+            do { try await remote.connect() }
+            catch let refused as Remote.Refused { throw refused }
+            catch { throw Remote.Refused(errorDescription: "No answer from \(address). Check that Dominion is open on your Mac, and that Tailscale is on.") }
+            if !Task.isCancelled { Saved.write(address, code) }
+            return remote
         }
     }
+    private func open(_ work: @escaping () async throws -> Service) {
+        connecting = true; trouble = nil; field = nil
+        attempt = Task {
+            let result: Result<Service, any Error>
+            do { result = .success(try await work()) } catch { result = .failure(error) }
+            if Task.isCancelled { return } // a scanned code took over
+            connecting = false
+            switch result {
+            case .success(let service): enter(service)
+            case .failure(let error): trouble = error.localizedDescription
+            }
+        }
+    }
+    private func begin() {
+        #if os(macOS)
+        if !typing { if Host.shared.ready { host() } else { preparing = true }; return }
+        #endif
+        connect()
+    }
+    #if os(macOS)
+    private func host() { open { try await Host.shared.start() } }
+    #endif
 }

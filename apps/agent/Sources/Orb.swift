@@ -58,13 +58,28 @@ struct Orb: Sendable {
             """#, [branch, author.name, author.email], input: bundle, folder: "/", or: "The code could not be copied into the orb.")
     }
 
+    // Apple's container service is off until something starts it, also after the Mac restarts. Docker looks after itself.
+    func startService() async throws {
+        guard runtime == ["container"], try await execute(runtime + ["system", "status"]).code != 0 else { return }
+        let started = try await execute(runtime + ["system", "start", "--enable-kernel-install"])
+        guard started.code == 0 else { throw Failure(title: "Containers did not start on this Mac.", detail: started.errors.lastLines) }
+    }
+    func hasImage() async throws -> Bool {
+        guard runtime == ["container"] else { return true }
+        return try await execute(runtime + ["image", "inspect", image]).code == 0
+    }
+    func pullImage() async throws {
+        let pulled = try await execute(runtime + ["image", "pull", "--progress", "none", "--arch", "arm64", image])
+        guard pulled.code == 0 else { throw Failure(title: "The orb could not be downloaded.", detail: pulled.errors.lastLines) }
+    }
+
     // Starts a sleeping orb, and tells a missing one apart from a container service that is off
     func wake() async throws {
         if try await execute(runtime + ["exec", name, "true"]).code == 0 { return }
         let started = try await execute(runtime + ["start", name])
         if started.code == 0 { return }
         let list = try await execute(runtime + ["ls", "-a"])
-        guard list.code == 0 else { throw Failure(title: "Containers are not running on this Mac.", detail: "Run “container system start” in Terminal, then try again.") }
+        guard list.code == 0 else { throw Failure(title: "Containers are not running on this Mac.", detail: "Try again to start them. If you use Docker, open it first.") }
         if !list.text.contains(name) { throw Failure(title: "This orb is gone and cannot be restarted.", detail: "", lost: true) }
         throw Failure(title: "The orb did not wake.", detail: started.errors.lastLines)
     }

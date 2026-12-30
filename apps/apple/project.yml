@@ -9,7 +9,22 @@ settings:
     MARKETING_VERSION: 0.1.0
     CURRENT_PROJECT_VERSION: 1
     GENERATE_INFOPLIST_FILE: YES
+packages:
+  Hummingbird: { url: "https://github.com/hummingbird-project/hummingbird.git", from: 2.0.0 }
+  AsyncHTTPClient: { url: "https://github.com/swift-server/async-http-client.git", from: 1.24.0 }
 targets:
+  dominion-agent: # apps/agent, built again here so the Mac app can carry it
+    type: tool
+    platform: macOS
+    sources: [../agent/Sources]
+    dependencies: [{ package: Hummingbird }, { package: AsyncHTTPClient }]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dallascarraher.agent.helper
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        ARCHS: arm64
+        ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
   Dominion:
     type: application
     platform: auto
@@ -17,10 +32,14 @@ targets:
     sources:
       - Dominion
       - ../agent/Sources/Threads.swift
+      - ../agent/Sources/Setup.swift
       - { path: ../../design/art, buildPhase: resources }
+    dependencies:
+      - { target: dominion-agent, destinationFilters: [macOS], embed: true, codeSign: true, copy: { destination: executables } }
     info:
       path: Info.plist
       properties:
+        CFBundleURLTypes: [{ CFBundleURLName: com.dallascarraher.agent, CFBundleURLSchemes: [dominion] }]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSExceptionDomains: # Tailscale encrypts these itself, but iOS sees plain HTTP to a public address
@@ -31,6 +50,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dallascarraher.agent
+        "ARCHS[sdk=macosx*]": arm64 # Apple's containers need Apple silicon
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

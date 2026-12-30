@@ -14,8 +14,10 @@ actor Agent {
     }
     struct Refusal: Error { let text: String }
 
-    private let model: Model, runtime: [String], image: String, folder: URL
-    private let projects: [String: URL], names: [String]
+    private var model: Model
+    private let runtime: [String], image: String, folder: URL
+    private var projects: [String: URL], names: [String]
+    private var quitting = false
     private var records: [String: Record] = [:], order: [String] = [] // newest first
     private var runs: [String: Task<Void, Never>] = [:]
     private var streamed: [String: ContinuousClock.Instant] = [:]
@@ -37,6 +39,20 @@ actor Agent {
             records[record.thread.id] = record
         }
         order = records.values.sorted { $0.created > $1.created }.map(\.thread.id)
+    }
+
+    // Takes a new key or list of projects without interrupting anyone
+    func use(key: String, projects: [URL]) {
+        model.key = key
+        names = projects.map(\.lastPathComponent)
+        self.projects = Dictionary(uniqueKeysWithValues: zip(names, projects))
+        for listener in listeners.values { listener.yield(.all(snapshot())) }
+    }
+    // Puts every orb to sleep, so none keeps running after the agent
+    func quit() async {
+        quitting = true
+        for run in runs.values { run.cancel() }
+        for run in runs.values { await run.value }
     }
 
     // MARK: What the app calls
@@ -120,7 +136,7 @@ actor Agent {
             do { try await work(id) }
             catch {
                 if Task.isCancelled || error is CancellationError {
-                    change(id) { $0.status = .asleep; $0.activity = ""; $0.log.append(Entry(.note("You stopped him."))) }
+                    change(id) { $0.status = .asleep; $0.activity = ""; $0.log.append(Entry(.note(quitting ? "The agent quit, so he stopped here." : "You stopped him."))) }
                 } else { fail(id, error as? Failure ?? Failure(title: "Something went wrong.", detail: "\(error)")) }
             }
             // Not a child of the cancelled task, so a stopped thread still stops its orb
@@ -203,8 +219,14 @@ actor Agent {
     }
 
     private func prepare(_ id: String, _ orb: Orb) async throws {
-        guard let record = records[id], let project = projects[record.thread.project] else { throw Failure(title: "This project is not open.", detail: "Start the agent with its folder, then try again.") }
+        guard let record = records[id], let project = projects[record.thread.project] else { throw Failure(title: "This project is not open.", detail: "Add its folder to the agent, then try again.") }
+        try await orb.startService()
         if !record.unmade { return try await orb.wake() }
+        if try await !orb.hasImage() {
+            change(id) { $0.activity = "Downloading the orb, about 1 GB, the first time only" }
+            try await orb.pullImage()
+            change(id) { $0.activity = "Starting the orb" }
+        }
         func git(_ arguments: String...) async throws -> Output { try await execute(["git", "-C", project.path] + arguments) }
         let head = try await git("rev-parse", "HEAD")
         guard head.code == 0 else { throw Failure(title: "This project has no commits yet.", detail: "He works on a copy of your last commit.") }

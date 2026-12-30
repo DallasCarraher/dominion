@@ -2,26 +2,21 @@
 
 A coding agent for your Mac and iPhone. Each thread works in an orb, a Linux container with its own copy of your code.
 
-- `apps/agent` runs on your Mac. It talks to the model, runs the orbs and keeps the threads.
 - `apps/apple` is the app for Mac, iPhone and iPad.
+- `apps/agent` runs on your Mac, inside the Mac app. It talks to the model, runs the orbs and keeps the threads.
 - `design` holds the art, theme, logos and icons.
 
-## Start the agent
+## Use it
 
-You need a Mac with Apple silicon, macOS 26 or later, Xcode, and an Anthropic API key.
+You need a Mac with Apple silicon and macOS 26 or later, and an [Anthropic API key](https://platform.claude.com/settings/keys).
 
-```sh
-brew install container
-container system start
+Open Dominion on the Mac and press Start on this Mac. It installs Apple's container tool, checks your key and asks which Git repositories he may copy. The first thread also downloads the container image, about 1 GB. The agent runs while Dominion is open, even with its window closed.
 
-cd apps/agent
-export ANTHROPIC_API_KEY=...
-swift run dominion-agent ~/code/my-project
-```
+To use an iPhone, install [Tailscale](https://tailscale.com) on both, press the phone button on the Mac, and scan the code.
 
-It prints an address and a code. The first thread also downloads the container image, about 1 GB. To use Docker instead, set `DOMINION_CONTAINER="docker container"`. To start orbs from another image, set `DOMINION_IMAGE`. The image needs `bash`, `git` and `timeout`.
+## Build it
 
-## Open the app
+You need Xcode.
 
 ```sh
 brew install xcodegen
@@ -30,9 +25,19 @@ xcodegen generate
 open Dominion.xcodeproj
 ```
 
-Run the Dominion scheme on My Mac, and press Connect. The code is already filled in.
+The Mac app builds the agent and carries it inside.
 
-An iPhone needs to reach the Mac. With [Tailscale](https://tailscale.com) on both, start the agent with `--host` and your Mac's Tailscale address, then type that address with `:4242` and the code into the app. Without Tailscale, the code and your conversations cross the network unencrypted.
+## Run the agent without the app
+
+```sh
+cd apps/agent
+export ANTHROPIC_API_KEY=...
+swift run dominion-agent ~/code/my-project
+```
+
+It prints an address and a code. Install Apple's [container](https://github.com/apple/container) first, or use Docker with `DOMINION_CONTAINER="docker container"`. To start orbs from another image, set `DOMINION_IMAGE`. The image needs `bash`, `git` and `timeout`.
+
+For an iPhone, add `--host` and your Mac's Tailscale address. Without Tailscale, the code and your conversations cross the network unencrypted.
 
 ## What an orb can and cannot do
 

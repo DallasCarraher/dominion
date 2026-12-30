@@ -9,6 +9,10 @@ struct Client: View {
     @Environment(\.horizontalSizeClass) private var width
     @State private var place: Place?
     @State private var details = false
+    #if os(macOS)
+    @State private var pairing = false
+    @Environment(\.openSettings) private var openSettings
+    #endif
 
     private var compact: Bool { width == .compact }
     private var current: AgentThread? { if case .thread(let id) = place { service.thread(id) } else { nil } }
@@ -21,7 +25,10 @@ struct Client: View {
                     #if os(iOS)
                     ToolbarItem(placement: .topBarLeading) { Image("Logo").resizable().scaledToFit().frame(width: 137, height: 24).accessibilityLabel("Dominion") }.sharedBackgroundVisibility(.hidden)
                     #endif
-                    ToolbarItem { Menu("More", systemImage: "ellipsis") { Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", action: signOut) }.menuIndicator(.hidden).tint(.ink) }
+                    #if os(macOS)
+                    if hosting { ToolbarItem { Button("Connect iPhone", systemImage: "iphone") { pairing = true }.tint(.ink) } }
+                    #endif
+                    ToolbarItem { Menu("More", systemImage: "ellipsis") { more }.menuIndicator(.hidden).tint(.ink) }
                     ToolbarSpacer(.fixed)
                     ToolbarItem { Button("New thread", systemImage: "plus") { place = .new(current?.project ?? service.projects.first ?? "") }.keyboardShortcut("n").tint(.ink) }
                 }
@@ -50,6 +57,9 @@ struct Client: View {
                 }
             }
         }
+        #if os(macOS)
+        .sheet(isPresented: $pairing) { Pairing() }
+        #endif
         .onAppear {
             if compact { return }
             place = (service.nextWaiting(after: nil) ?? service.ordered.first?.id).map(Place.thread) ?? .new(service.projects.first ?? "")
@@ -57,6 +67,18 @@ struct Client: View {
         }
         .onChange(of: place) { if compact { details = false } }
     }
+
+    @ViewBuilder private var more: some View {
+        #if os(macOS)
+        if hosting { Button("Settings…", systemImage: "gearshape") { openSettings() } } else { signOutButton }
+        #else
+        signOutButton
+        #endif
+    }
+    private var signOutButton: some View { Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", action: signOut) }
+    #if os(macOS)
+    private var hosting: Bool { (service as? Remote)?.isLocal == true }
+    #endif
 
     @ToolbarContentBuilder private var heading: some ToolbarContent {
         ToolbarItem(placement: compact ? .principal : .navigation) {
