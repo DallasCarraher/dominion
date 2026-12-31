@@ -31,6 +31,7 @@ enum JSON: Codable, Sendable {
     }
     var string: String? { if case .string(let x) = self { x } else { nil } }
     var number: Double? { if case .number(let x) = self { x } else { nil } }
+    var flag: Bool? { if case .bool(let x) = self { x } else { nil } }
     var array: [JSON] { if case .array(let x) = self { x } else { [] } }
 }
 extension JSON: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, ExpressibleByBooleanLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral {
@@ -41,25 +42,28 @@ extension JSON: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral, Express
     init(dictionaryLiteral elements: (String, JSON)...) { self = .object(Dictionary(uniqueKeysWithValues: elements)) }
 }
 
-// Claude's Messages API. Blocks are kept as they came, because thinking blocks must go back unchanged.
+// The Messages API, which Anthropic and OpenRouter both speak. Blocks are kept as they came, because thinking blocks must go back unchanged.
+// OpenAI's own Responses API is translated to and from the same blocks in Responses.swift.
 struct Model: Sendable {
-    var key: String
-    let address: String
+    var keys: [Account: String]
     private static let client = {
         var setup = HTTPClient.Configuration(timeout: .init(connect: .seconds(10), read: .minutes(5)))
         setup.connectionPool.retryConnectionEstablishment = false // or it retries in silence until the whole request times out
         return HTTPClient(configuration: setup)
     }()
 
-    func reply(to messages: [JSON], model: String, system: String, tools: JSON, text: @Sendable (String) async -> Void) async throws -> (blocks: [JSON], stop: String) {
+    func reply(to messages: [JSON], in thread: String, choice: Choice, system: String, tools: JSON, used: @Sendable (JSON) async -> Void, text: @Sendable (String) async -> Void) async throws -> (blocks: [JSON], stop: String) {
+        let account = choice.account, openAI = account == .openai || account == .chatgpt
+        guard let key = keys[account] else { throw Failure(title: "\(account.name) is not connected.", detail: "Connect it again, or choose another model for this thread.") }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys // the same bytes every time, so the prompt cache holds
-        var request = HTTPClientRequest(url: address + "/v1/messages")
+        var request = HTTPClientRequest(url: account.address + (openAI ? "/v1/responses" : "/v1/messages"))
         request.method = .POST
-        request.headers = ["content-type": "application/json", "x-api-key": key, "anthropic-version": "2026-10-21"]
-        request.body = .bytes(ByteBuffer(bytes: try encoder.encode([
-            "model": .string(model), "max_tokens": 64000, "stream": true, "cache_control": ["type": "ephemeral"],
-            "system": .string(system), "tools": tools, "messages": .array(messages),
+        request.headers = ["content-type": "application/json"]
+        for (name, value) in account.headers(key) { request.headers.add(name: name, value: value) }
+        request.body = .bytes(ByteBuffer(bytes: try encoder.encode(openAI ? Responses.body(messages.map(Self.pictured), thread: thread, choice: choice, system: system, tools: tools) : [
+            "model": .string(Models.id(choice.model, on: account)), "output_config": ["effort": .string(choice.effort.rawValue)], "max_tokens": 64000, "stream": true, "cache_control": ["type": "ephemeral"],
+            "system": .string(system), "tools": tools, "messages": .array(Self.readable(messages, by: choice.model)),
         ] as JSON)))
 
         for attempt in 1... {
@@ -71,24 +75,49 @@ struct Model: Sendable {
                 if attempt < 4 { try await Task.sleep(for: .seconds(attempt * 2)); continue }
                 throw Failure(title: "The model cannot be reached.", detail: "Check this Mac’s internet connection.")
             }
-            if response.status == .ok { return try await read(response.body, text) }
+            if response.status == .ok { return try await openAI ? Responses.read(response.body, account, used, text) : read(response.body, used, text) }
             let detail = try? JSONDecoder().decode(JSON.self, from: Data(try await response.body.collect(upTo: 1 << 20).readableBytesView))
+            if let limit = Responses.limit(detail?["error"], account) { throw limit }
             if response.status.code == 429 || response.status.code >= 500, attempt < 4 {
                 let wait = response.headers.first(name: "retry-after").flatMap(Double.init) ?? Double(attempt * 2)
                 try await Task.sleep(for: .seconds(min(wait, 60)))
                 continue
             }
-            throw Failure(title: response.status == .unauthorized ? "The model rejected your API key." : "The model returned an error.",
-                          detail: detail?["error"]?["message"]?.string ?? "Status \(response.status.code)")
+            throw Failure(title: response.status == .unauthorized ? "\(account.company) rejected your \(account.isPlan ? "sign-in" : "key")." : response.status == .paymentRequired ? "Your \(account.company) balance is too low." : "The model returned an error.",
+                          detail: detail?["error"]?["message"]?.string ?? detail?["detail"]?.string ?? "Status \(response.status.code)")
         }
         fatalError()
     }
 
-    private func read(_ body: HTTPClientResponse.Body, _ text: @Sendable (String) async -> Void) async throws -> (blocks: [JSON], stop: String) {
-        var blocks: [JSON] = [], partial = "", stop: String?, line: [UInt8] = []
+    // Each message says which family wrote it. Claude and GPT cannot read each other's reasoning, so it stays home.
+    static func readable(_ messages: [JSON], by model: String) -> [JSON] {
+        messages.compactMap { message in
+            guard message["role"]?.string == "assistant" else { return pictured(message) }
+            let own = (message["claude"]?.flag ?? true) == Models.isClaude(model)
+            let blocks = (message["content"]?.array ?? []).filter { own || !["thinking", "redacted_thinking"].contains($0["type"]?.string) }.compactMap(Responses.plain)
+            return blocks.isEmpty ? nil : ["role": "assistant", "content": .array(blocks)]
+        }
+    }
+
+    // Pictures are kept as files, and go in here
+    static func pictured(_ message: JSON) -> JSON {
+        var message = message
+        message["content"] = .array((message["content"]?.array ?? []).map { block in
+            guard let path = block["source"]?["path"]?.string, let type = block["source"]?["media_type"] else { return block }
+            guard let data = try? Data(contentsOf: URL(filePath: path)) else { return ["type": "text", "text": "[This picture is gone.]"] }
+            return ["type": "image", "source": ["type": "base64", "media_type": type, "data": .string(data.base64EncodedString())]]
+        })
+        return message
+    }
+
+    private func read(_ body: HTTPClientResponse.Body, _ used: @Sendable (JSON) async -> Void, _ text: @Sendable (String) async -> Void) async throws -> (blocks: [JSON], stop: String) {
+        var blocks: [JSON] = [], partial = "", stop: String?, usage: [String: JSON] = [:]
+        // The first event counts what was read, and the last what was written. Later numbers replace earlier ones.
+        func count(_ json: JSON?) { if case .object(let new)? = json { usage.merge(new.filter { $1.number != nil }) { $1 } } }
         func event(_ json: JSON) async throws {
             let i = blocks.count - 1
             switch json["type"]?.string {
+            case "message_start": count(json["message"]?["usage"])
             case "content_block_start": blocks.append(json["content_block"] ?? [:]); partial = ""
             case "content_block_delta":
                 guard i >= 0, let delta = json["delta"] else { return }
@@ -104,25 +133,31 @@ struct Model: Sendable {
                 if i >= 0, blocks[i]["type"]?.string == "tool_use", !partial.isEmpty {
                     blocks[i]["input"] = (try? JSONDecoder().decode(JSON.self, from: Data(partial.utf8))) ?? [:]
                 }
-            case "message_delta": stop = json["delta"]?["stop_reason"]?.string ?? stop
+            case "message_delta": count(json["usage"]); stop = json["delta"]?["stop_reason"]?.string ?? stop
             case "error": throw Failure(title: "The model stopped partway.", detail: json["error"]?["message"]?.string ?? "")
             default: break
             }
         }
         do {
-            for try await chunk in body {
-                for byte in chunk.readableBytesView {
-                    if byte != 10 { line.append(byte); continue }
-                    if line.starts(with: Array("data:".utf8)), let json = try? JSONDecoder().decode(JSON.self, from: Data(line.dropFirst(5))) { try await event(json) }
-                    line.removeAll(keepingCapacity: true)
-                }
-            }
-        } catch let failure as Failure { throw failure }
-        catch {
+            try await Self.events(in: body, event)
+            await used(.object(usage))
+        } catch {
+            await used(.object(usage)) // a reply that stops partway is billed too
+            if error is Failure { throw error }
             try Task.checkCancellation()
-            throw Failure(title: "The connection to the model dropped.", detail: "Nothing he saved is lost.")
+            throw Failure.dropped
         }
-        guard let stop else { throw Failure(title: "The connection to the model dropped.", detail: "Nothing he saved is lost.") }
+        guard let stop else { throw Failure.dropped }
         return (blocks, stop)
+    }
+    static func events(in body: HTTPClientResponse.Body, _ event: (JSON) async throws -> Void) async throws {
+        var line: [UInt8] = []
+        for try await chunk in body {
+            for byte in chunk.readableBytesView {
+                if byte != 10 { line.append(byte); continue }
+                if line.starts(with: Array("data:".utf8)), let json = try? JSONDecoder().decode(JSON.self, from: Data(line.dropFirst(5))) { try await event(json) }
+                line.removeAll(keepingCapacity: true)
+            }
+        }
     }
 }

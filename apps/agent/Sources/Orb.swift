@@ -3,6 +3,7 @@ import Foundation
 struct Failure: Error {
     let title: String, detail: String
     var lost = false
+    static let dropped = Failure(title: "The connection to the model dropped.", detail: "Nothing he saved is lost.")
 }
 
 struct Output: Sendable {
@@ -11,7 +12,7 @@ struct Output: Sendable {
 }
 
 // Runs a program on the Mac. Files stand in for pipes, so a chatty program can never block on us.
-func execute(_ command: [String], input: Data? = nil) async throws -> Output {
+func execute(_ command: [String], input: Data? = nil, environment: [String: String]? = nil) async throws -> Output {
     let folder = FileManager.default.temporaryDirectory.appending(path: "dominion-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -24,6 +25,7 @@ func execute(_ command: [String], input: Data? = nil) async throws -> Output {
     let process = Process()
     process.executableURL = URL(filePath: "/usr/bin/env")
     process.arguments = command
+    if let environment { process.environment = environment }
     process.standardInput = try input.map { try FileHandle(forReadingFrom: file("in", $0)) } ?? FileHandle.nullDevice
     process.standardOutput = try FileHandle(forWritingTo: out)
     process.standardError = try FileHandle(forWritingTo: err)
@@ -108,8 +110,27 @@ struct Orb: Sendable {
     }
 
     func changes(since base: String) async throws -> [Edit] {
-        let output = try await must(#"git add -A -N . && git -c core.quotePath=false diff --no-color --no-ext-diff "$1""#, [base], or: "The changes could not be read.")
+        let output = try await must(#"git add -A -N . && git -c core.quotePath=false diff --no-color --no-ext-diff "$(git merge-base HEAD "$1")""#, [base], or: "The changes could not be read.")
         return parse(diff: output.text)
+    }
+
+    // Brings in the user's newest commit without touching his work
+    func refresh(from bundle: Data) async throws {
+        try await must("cat > /tmp/latest.bundle && git fetch -q /tmp/latest.bundle +HEAD:refs/dominion/latest && rm /tmp/latest.bundle", input: bundle, or: "Your latest commit could not be copied into the orb.")
+    }
+    // What the remote has, as origin/HEAD
+    func fetched(_ bundle: Data) async throws {
+        try await must("cat > /tmp/origin.bundle && git fetch -q /tmp/origin.bundle +refs/dominion/origin:refs/remotes/origin/HEAD && rm /tmp/origin.bundle", input: bundle, or: "origin could not be copied into the orb.")
+    }
+    // The commit to push. Changes that are not in it would be left behind without a word.
+    func committed() async throws -> Data {
+        try await must(#"""
+            [ -z "$(git status --porcelain)" ] || { echo "Some changes are not committed. Commit them, or remove what does not belong." >&2; exit 1; }
+            git bundle create -q /tmp/push.bundle HEAD >&2 && cat /tmp/push.bundle && rm /tmp/push.bundle
+            """#, or: "Nothing was pushed.").data
+    }
+    func attach(_ name: String, _ data: Data) async throws {
+        try await must(#"mkdir -p /attachments && cat > "/attachments/$1""#, [name], input: data, folder: "/", or: "\(name) could not be copied into the orb.")
     }
 
     // Commits what is there and returns the branch as a bundle

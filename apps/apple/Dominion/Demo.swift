@@ -4,35 +4,61 @@ import SwiftUI
 @Observable final class Demo: Service {
     @ObservationIgnored private var runs: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var created = 0
+    @ObservationIgnored private var files: [String: [Attachment]] = [:]
 
     override init() {
         super.init()
         projects = ["checkout-web", "orders-api", "emails", "billing-jobs"]
-        threads = Demo.examples
+        threads = Demo.examples.map { var thread = $0; thread.choice = Choice(account: .anthropic); thread.spent = [Spending(account: .anthropic, model: "Opus 5.6", read: 412_000, cached: 371_000, wrote: 9100, cost: 0.44)]; thread.context = 84_000; return thread }
+        accounts = [.anthropic]
         play("cards", after: 8, [
             .edit(Edit(verb: "Edited", file: "src/payments/charge.test.ts", diff: "+test('retries a timeout once with the same key', async () => {\n+  gateway.failOnce(new GatewayTimeout())\n+  await charge(card, 4200)\n+  expect(gateway.keys()).toEqual([key, key])\n+})")),
             .tool(verb: "Ran", target: "pnpm test charge", result: "41 passed"),
             .say("Tests pass. I am checking the same path in a real browser with a card that always times out."),
             .tool(verb: "Opened", target: "/checkout?card=timeout", result: "recovered on second try"),
-            .done(title: "Checkout now retries a timed-out card once.", next: [Action(id: "next", label: "Open a pull request"), Action(id: "next", label: "Log each retry too")]),
+            .done(title: "Checkout now retries a timed-out card once.", next: [Action(id: "next", label: "Log each retry too")]),
         ])
     }
 
-    override func create(_ project: String, _ text: String, _ model: String) -> String {
+    override func create(_ project: String, _ draft: Draft, _ choice: Choice) -> String {
         created += 1
         let id = "new-\(created)"
-        threads.insert(AgentThread(id: id, title: AgentThread.title(text), project: project, branch: "thread-\(created)", status: .waking, log: [Entry(.user(text))]), at: 0)
+        threads.insert(AgentThread(id: id, title: draft.title, project: project, branch: "thread-\(created)", status: .waking, choice: choice, log: draft.entries), at: 0)
+        threads[0].spent = [Spending(account: choice.account, model: choice.model, read: 58_000, cached: 41_000, wrote: 2300, cost: choice.account.isPlan ? 0 : 0.12)]; threads[0].context = 21_000
+        files[id] = draft.files
         wake(id, [.say("I have the repo open. First I am finding where this happens."), .tool(verb: "Searched", target: "src/", result: "3 likely files"),
                   .edit(Edit(verb: "Edited", file: "src/index.ts", diff: "-// TODO\n+start()")), .tool(verb: "Ran", target: "pnpm test", result: "all passed"), Self.finish("Finished, and the tests pass.")])
         return id
     }
 
-    override func reply(_ id: String, _ text: String, _ model: String) {
+    override func connect(_ account: Account, _ key: String?) async throws {
+        try await Task.sleep(for: .seconds(0.6))
+        accounts = Account.allCases.filter { $0 == account ? key != nil : accounts.contains($0) }
+    }
+    override func file(_ name: String, in id: String) async -> Data? { files[id]?.first { $0.name == name }?.data }
+    override func edit(_ id: String, _ edit: EditRequest) {
+        change(id) { thread in
+            if let choice = edit.choice { thread.choice = choice }
+            if let title = edit.title, !title.isEmpty { thread.title = title }
+            if let pinned = edit.pinned { thread.pinned = pinned }
+            if let archived = edit.archived { thread.archived = archived }
+        }
+    }
+    override func start(_ chore: Chore, in id: String, archive: Bool) {
+        guard chore == .ship else { return reply(id, Draft(text: chore.name)) }
+        settle(id, "You asked for something else")
+        change(id) { $0.log.append(Entry(.user(archive ? "Ship then Archive" : "Ship"))); $0.shipped = nil }
+        work(id, [.tool(verb: "Fetched", target: "origin", result: ""), .tool(verb: "Ran", target: "git rebase origin/HEAD && pnpm test", result: "all passed"), .tool(verb: "Pushed", target: "4e1b7c2", result: "to origin/main"), Self.finish("Your changes are on main.")]) { thread in
+            thread.shipped = true
+            if archive { thread.archived = true }
+        }
+    }
+
+    override func reply(_ id: String, _ draft: Draft) {
+        files[id, default: []] += draft.files
         settle(id, "You replied instead")
-        change(id) { $0.log.append(Entry(.user(text))) }
-        wake(id, text == "Open a pull request"
-            ? [.tool(verb: "Pushed", target: thread(id)?.branch ?? "", result: "up to date"), .done(title: "The pull request is open.", next: [])]
-            : [.say("Understood. I am changing that now."), .tool(verb: "Ran", target: "pnpm test", result: "all passed"), Self.finish("Updated, and the tests pass.")])
+        change(id) { $0.log += draft.entries; $0.shipped = nil; $0.archived = nil }
+        wake(id, [.say("Understood. I am changing that now."), .tool(verb: "Ran", target: "pnpm test", result: "all passed"), Self.finish("Updated, and the tests pass.")])
     }
 
     override func answer(_ id: String, _ action: Action) {
@@ -49,7 +75,7 @@ import SwiftUI
         case "restore":
             settle(id, "You started a new orb from 14:02")
             wake(id, [.say("I am back on a new orb with the copy from 14:02. I will redo the two missing edits first."), .tool(verb: "Ran", target: "pnpm import", result: "9,400 of 9,400"), Self.finish("All of last year’s invoices are in.")])
-        default: reply(id, action.label, "")
+        default: reply(id, Draft(text: action.label))
         }
     }
 
@@ -58,21 +84,21 @@ import SwiftUI
         change(id) { $0.status = .asleep; $0.activity = ""; $0.log.append(Entry(.note("You stopped him."))) }
     }
 
-    private static func finish(_ title: String) -> Entry.Kind { .done(title: title, next: [Action(id: "next", label: "Open a pull request")]) }
+    private static func finish(_ title: String) -> Entry.Kind { .done(title: title, next: []) }
     private func change(_ id: String, _ edit: (inout AgentThread) -> Void) {
         guard let i = threads.firstIndex(where: { $0.id == id }) else { return }
         withAnimation(.message) { edit(&threads[i]) }
     }
     private func settle(_ id: String, _ outcome: String) { change(id) { $0.settle(outcome) } }
-    private func work(_ id: String, _ script: [Entry.Kind]) {
+    private func work(_ id: String, _ script: [Entry.Kind], then end: @escaping (inout AgentThread) -> Void = { _ in }) {
         change(id) { $0.status = .working; $0.activity = "Working on it" }
-        play(id, after: 1.5, script)
+        play(id, after: 1.5, script, then: end)
     }
     private func wake(_ id: String, _ script: [Entry.Kind]) {
         change(id) { $0.status = .waking; $0.activity = "Starting the orb" }
         play(id, after: 1.5, waking: true, script)
     }
-    private func play(_ id: String, after delay: Double, waking: Bool = false, _ script: [Entry.Kind]) {
+    private func play(_ id: String, after delay: Double, waking: Bool = false, _ script: [Entry.Kind], then end: @escaping (inout AgentThread) -> Void = { _ in }) {
         runs[id]?.cancel()
         runs[id] = Task { [weak self] in
             if waking {
@@ -86,7 +112,7 @@ import SwiftUI
                 self?.change(id) { thread in
                     thread.log.append(Entry(kind))
                     switch kind {
-                    case .done: thread.status = .done; thread.activity = ""
+                    case .done: thread.status = .done; thread.activity = ""; end(&thread)
                     case .tool: thread.activity = "Reading the result"
                     default: thread.activity = "Working on it"
                     }
@@ -105,7 +131,7 @@ import SwiftUI
             Entry(.user("Let people pay with a gift card.")),
             Entry(.edit(Edit(verb: "Edited", file: "src/checkout/methods.ts", diff: "-export const methods = ['card']\n+export const methods = ['card', 'gift-card']"))),
             Entry(.tool(verb: "Ran", target: "pnpm test checkout", result: "63 passed")),
-            Entry(.done(title: "Gift cards work at checkout.", next: [Action(id: "next", label: "Open a pull request"), Action(id: "next", label: "Allow a gift card plus a card")])),
+            Entry(.done(title: "Gift cards work at checkout.", next: [Action(id: "next", label: "Allow a gift card plus a card")])),
         ]),
         AgentThread(id: "orders", title: "Rename the orders table", project: "orders-api", branch: "orders-to-purchases", status: .asks, log: [
             Entry(.user("Rename orders to purchases everywhere, without downtime.")),

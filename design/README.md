@@ -1,9 +1,10 @@
 # Dominion design assets
 
-Use `art/` in the product. `originals/` holds the largest version of each drawing, for new crops and for redrawing.
+Use `art/` in the product. The app shows only `night` and `wizard.png`. The large poses are kept for places with room for them, such as a widget or the website. `originals/` holds the largest version of each drawing, for new crops and for redrawing.
 
 | File | Use it for |
 |---|---|
+| `wizard.png` | The small wizard in threads: eleven 48 pixel frames for standing, two steps, Needs you, Done, Stuck, Orb lost and Asleep, then standing, Needs you and Stuck with his eyes shut. Show it at 48 points or a multiple, without smoothing |
 | `night` | Login screen and the top of the website |
 | `orb` | Explaining what an orb is: website, docs |
 | `wake` | Waking, and an empty new thread |

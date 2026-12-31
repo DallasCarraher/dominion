@@ -5,19 +5,29 @@ import SwiftUI
 @Observable class Service {
     var projects: [String] = []
     var threads: [AgentThread] = []
+    var accounts: [Account] = [] // the connected ones
+    var host = "" // what OpenAI calls the machine he works on
     var problem: Problem?
     var offline = false
 
     struct Problem { let text: String, retry: (() -> Void)? }
 
-    func create(_ project: String, _ text: String, _ model: String) -> String { "" }
-    func reply(_ id: String, _ text: String, _ model: String) {}
+    var isLocal: Bool { false } // the agent runs on this machine
+    var machine: String { isLocal ? "This Mac" : "Your Mac" }
+
+    func create(_ project: String, _ draft: Draft, _ choice: Choice) -> String { "" }
+    func reply(_ id: String, _ draft: Draft) {}
+    func edit(_ id: String, _ edit: EditRequest) {}
+    func start(_ chore: Chore, in id: String, archive: Bool = false) {}
+    func connect(_ account: Account, _ key: String?) async throws {}
+    func file(_ name: String, in id: String) async -> Data? { nil }
     func answer(_ id: String, _ action: Action) {}
     func stop(_ id: String) {}
     func close() {}
 
     func thread(_ id: String?) -> AgentThread? { threads.first { $0.id == id } }
-    var ordered: [AgentThread] { projects.flatMap { project in threads.filter { $0.project == project } } }
+    var active: [AgentThread] { threads.filter { $0.archived != true } }
+    var ordered: [AgentThread] { projects.flatMap { project in active.filter { $0.project == project } } }
     var waiting: [AgentThread] { ordered.filter(\.needsYou) }
     func nextWaiting(after id: String?) -> String? {
         let all = ordered, start = (all.firstIndex { $0.id == id } ?? -1) + 1
@@ -32,7 +42,7 @@ import SwiftUI
     @ObservationIgnored private var feed: Task<Void, Never>?
 
     init(address: URL, code: String) { self.address = address; self.code = code }
-    var isLocal: Bool { address.host() == "127.0.0.1" }
+    override var isLocal: Bool { address.host() == "127.0.0.1" }
 
     static func url(_ text: String) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,14 +72,25 @@ import SwiftUI
     }
     override func close() { feed?.cancel() }
 
-    override func create(_ project: String, _ text: String, _ model: String) -> String {
+    override func create(_ project: String, _ draft: Draft, _ choice: Choice) -> String {
         let id = UUID().uuidString.lowercased()
         // Shown at once. The agent's own copy replaces it a moment later.
-        threads.insert(AgentThread(id: id, title: AgentThread.title(text), project: project, branch: "", status: .waking, activity: "Starting the orb", log: [Entry(.user(text))]), at: 0)
-        post("threads", NewThreadRequest(id: id, project: project, text: text, model: Models.id(model)))
+        threads.insert(AgentThread(id: id, title: draft.title, project: project, branch: "", status: .waking, activity: "Starting the orb", choice: choice, log: draft.entries), at: 0)
+        post("threads", NewThreadRequest(id: id, project: project, text: draft.text, model: choice.model, account: choice.account, effort: choice.effort, files: draft.files))
         return id
     }
-    override func reply(_ id: String, _ text: String, _ model: String) { post("threads/\(id)/replies", ReplyRequest(text: text, model: Models.id(model))) }
+    override func reply(_ id: String, _ draft: Draft) { post("threads/\(id)/replies", ReplyRequest(text: draft.text, files: draft.files)) }
+    override func edit(_ id: String, _ edit: EditRequest) { post("threads/\(id)/edits", edit) }
+    override func start(_ chore: Chore, in id: String, archive: Bool) { post("threads/\(id)/chores", ChoreRequest(chore: chore, archive: archive)) }
+    override func connect(_ account: Account, _ key: String?) async throws {
+        do { try await deliver(body("accounts", AccountRequest(account: account, key: key))) }
+        catch let refused as Refused { throw refused }
+        catch { throw Refused(errorDescription: "That did not reach your Mac.") }
+    }
+    override func file(_ name: String, in id: String) async -> Data? {
+        guard let (data, response) = try? await URLSession.shared.data(for: request("threads/\(id)/files/\(name)")), (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
     override func answer(_ id: String, _ action: Action) { post("threads/\(id)/answers", AnswerRequest(action: action.id)) }
     override func stop(_ id: String) { post("threads/\(id)/stop", AnswerRequest(action: "stop")) }
 
@@ -87,28 +108,32 @@ import SwiftUI
         default: throw Refused(errorDescription: "Something else is running at that address.")
         }
     }
-    private func post(_ path: String, _ body: some Encodable) {
+    private func post(_ path: String, _ content: some Encodable) { send(body(path, content)) }
+    private func body(_ path: String, _ content: some Encodable) -> URLRequest {
         var request = request(path)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONEncoder().encode(body)
-        send(request)
+        request.httpBody = try? JSONEncoder().encode(content)
+        return request
     }
     private func send(_ request: URLRequest) {
         problem = nil
         Task {
-            do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                if (response as? HTTPURLResponse)?.statusCode == 202 { return }
-                struct Reply: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
-                problem = Problem(text: (try? JSONDecoder().decode(Reply.self, from: data).error.message) ?? "The agent did not accept that.", retry: nil)
-            } catch { problem = Problem(text: "That did not reach your Mac.") { [weak self] in self?.send(request) } }
+            do { try await deliver(request) }
+            catch let refused as Refused { problem = Problem(text: refused.localizedDescription, retry: nil) }
+            catch { problem = Problem(text: "That did not reach your Mac.") { [weak self] in self?.send(request) } }
         }
+    }
+    private func deliver(_ request: URLRequest) async throws {
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 202 { return }
+        struct Reply: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
+        throw Refused(errorDescription: (try? JSONDecoder().decode(Reply.self, from: data).error.message) ?? "The agent did not accept that. Is Dominion up to date on your Mac?")
     }
     private func take(_ line: String) {
         guard line.hasPrefix("data:"), let event = try? JSONDecoder().decode(Event.self, from: Data(line.dropFirst(5).utf8)) else { return }
         switch event {
-        case .all(let all): projects = all.projects; threads = all.threads
+        case .all(let all): projects = all.projects; threads = all.threads; accounts = all.accounts ?? [.anthropic]; host = all.host ?? ""
         case .thread(let thread):
             withAnimation(.message) {
                 if let i = threads.firstIndex(where: { $0.id == thread.id }) { threads[i] = thread } else { threads.insert(thread, at: 0) }

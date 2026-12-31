@@ -65,27 +65,9 @@ extension View {
 enum Art {
     private static var loaded: [String: CGImage] = [:]
     static func image(_ name: String) -> Image {
-        if loaded[name] == nil, let url = Bundle.main.url(forResource: name, withExtension: "webp"), let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        if loaded[name] == nil, let url = Bundle.main.url(forResource: name, withExtension: name == "wizard" ? "png" : "webp"), let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
             loaded[name] = CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
         return loaded[name].map { Image(decorative: $0, scale: 1) } ?? Image(systemName: "photo")
-    }
-}
-
-// The flat plate he stands on, with hatching under his boots
-struct Plate: View {
-    let color: Color
-    var body: some View {
-        Canvas { context, size in
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(color))
-            let top = size.height * 0.8, tall = size.height - top
-            context.clip(to: Path(CGRect(x: 0, y: top, width: size.width, height: tall)))
-            var lines = Path()
-            for x in stride(from: 0, to: size.width + tall, by: 8.5) {
-                lines.move(to: CGPoint(x: x, y: top)); lines.addLine(to: CGPoint(x: x - tall, y: size.height))
-            }
-            context.stroke(lines, with: .color(.ink.opacity(0.12)), lineWidth: 1)
-        }
-        .accessibilityHidden(true)
     }
 }

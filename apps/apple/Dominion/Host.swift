@@ -4,11 +4,11 @@ import CoreImage.CIFilterBuiltins
 import CryptoKit
 import SwiftUI
 
-// Runs the agent that ships inside the Mac app, and keeps what it needs: containers, Git, a key and projects
+// Runs the agent that ships inside the Mac app, and keeps what it needs: containers, Git, model accounts and projects
 @Observable final class Host {
     static let shared = Host()
 
-    private(set) var key = Keychain.read("anthropic") ?? ""
+    private(set) var keys = Dictionary(uniqueKeysWithValues: Account.allCases.compactMap { account in Keychain.read(account.rawValue).map { (account, $0) } })
     private(set) var projects = (UserDefaults.standard.stringArray(forKey: "projects") ?? []).map { URL(filePath: $0) }
     private(set) var hasContainers = false
     private(set) var hasGit = false
@@ -17,11 +17,11 @@ import SwiftUI
     @ObservationIgnored private var input: FileHandle?
 
     static let environment = ProcessInfo.processInfo.environment
-    private static let folder = URL.applicationSupportDirectory.appending(path: "Dominion")
+    static let folder = URL.applicationSupportDirectory.appending(path: "Dominion")
     private static let log = folder.appending(path: "agent.log")
     static var code: String { (try? String(contentsOf: folder.appending(path: "code"), encoding: .utf8)) ?? "" }
 
-    var ready: Bool { hasContainers && hasGit && !key.isEmpty && !projects.isEmpty }
+    var ready: Bool { hasContainers && hasGit && !keys.isEmpty && !projects.isEmpty }
 
     private init() {
         signal(SIGPIPE, SIG_IGN) // writing to an agent that just died must not end the app
@@ -53,17 +53,17 @@ import SwiftUI
     }
     func installGit() { _ = try? Process.run(URL(filePath: "/usr/bin/xcode-select"), arguments: ["--install"]) }
 
-    func use(key: String) async throws {
-        var request = URLRequest(url: URL(string: (Self.environment["ANTHROPIC_BASE_URL"] ?? "https://api.anthropic.com") + "/v1/models")!)
-        request.setValue(key, forHTTPHeaderField: "x-api-key")
-        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
-        let status: Int?
-        do { status = (try await URLSession.shared.data(for: request).1 as? HTTPURLResponse)?.statusCode }
-        catch { throw Trouble(errorDescription: "The key could not be checked. Is this Mac online?") }
-        guard status == 200 else { throw Trouble(errorDescription: status == 401 ? "Anthropic did not accept that key." : "Anthropic could not check the key (status \(status ?? 0)).") }
-        guard Keychain.write("anthropic", key) else { throw Trouble(errorDescription: "The key could not be saved in your keychain.") }
-        self.key = key
+    func use(_ key: String?, for account: Account) async throws {
+        let old = keys[account]
+        if let key { try await account.check(key) }
+        guard keep(key, for: account) else { throw Trouble(errorDescription: "It could not be saved in your keychain.") }
         send()
+        if key == nil, account == .chatgpt { try await old.flatMap(ChatGPT.init)?.revoke() }
+    }
+    @discardableResult private func keep(_ key: String?, for account: Account) -> Bool {
+        if let key { guard Keychain.write(account.rawValue, key) else { return false } } else { Keychain.clear(account.rawValue) }
+        keys[account] = key
+        return true
     }
 
     func add(_ folders: [URL]) throws {
@@ -98,7 +98,7 @@ import SwiftUI
 
     private func launch() {
         guard process == nil else { return }
-        let process = Process(), pipe = Pipe()
+        let process = Process(), pipe = Pipe(), output = Pipe()
         process.executableURL = Bundle.main.url(forAuxiliaryExecutable: "dominion-agent")
         process.arguments = ["--app"]
         // An app opened from the Finder does not look in these folders
@@ -106,7 +106,16 @@ import SwiftUI
         process.standardInput = pipe
         try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         FileManager.default.createFile(atPath: Self.log.path, contents: nil)
-        if let log = try? FileHandle(forWritingTo: Self.log) { process.standardOutput = log; process.standardError = log }
+        let log = try? FileHandle(forWritingTo: Self.log)
+        process.standardOutput = output
+        if let log { process.standardError = log }
+        Task { // an account that a phone connected or disconnected must not reach the log, because it holds a key
+            do {
+                for try await line in output.fileHandleForReading.bytes.lines {
+                    if let change = try? JSONDecoder().decode(AccountRequest.self, from: Data(line.utf8)) { keep(change.key, for: change.account) } else { try log?.write(contentsOf: Data((line + "\n").utf8)) }
+                }
+            } catch {}
+        }
         process.terminationHandler = { _ in
             Task { @MainActor in
                 self.process = nil
@@ -120,7 +129,7 @@ import SwiftUI
         send()
     }
     private func send() {
-        guard process != nil, let line = try? JSONEncoder().encode(Setup(key: key, projects: projects.map(\.path))) else { return }
+        guard process != nil, let line = try? JSONEncoder().encode(Setup(keys: keys, projects: projects.map(\.path))) else { return }
         try? input?.write(contentsOf: line + Data("\n".utf8))
     }
 }
@@ -134,8 +143,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 struct Preparation: View {
     var start: (() -> Void)?
     @State private var host = Host.shared
-    @State private var key = ""
-    @State private var replacing = false
+    @State private var account: Account?
     @State private var busy: String?
     @State private var trouble: String?
     @Environment(\.dismiss) private var dismiss
@@ -148,36 +156,35 @@ struct Preparation: View {
                     Text("He works in orbs on this Mac. Each orb is a small Linux machine with its own copy of your code.").foregroundStyle(Color.muted).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            VStack(spacing: 0) {
-                step("Containers", host.hasContainers ? "Installed" : busy == "containers" ? "Downloading 170 MB…" : "Apple’s free tool that runs the orbs. Its installer asks for your Mac password.", done: host.hasContainers) {
-                    if !host.hasContainers { Button("Install") { run("containers") { try await host.installContainers() } }.disabled(busy != nil) }
-                }
-                if !host.hasGit {
-                    step("Git", "Apple’s command line tools include it. This opens Apple’s installer.", done: false) { Button("Install") { host.installGit() } }
-                }
-                step("Anthropic API key", keyDone ? "Saved in your keychain" : "He uses it to think. Anthropic bills you for what he uses.", done: keyDone) {
-                    if keyDone { Button("Replace") { replacing = true } } else { Link("Get a key", destination: URL(string: "https://platform.claude.com/settings/keys")!).foregroundStyle(Color.copper) }
-                } more: {
-                    if !keyDone {
-                        HStack {
-                            SecureField("API key", text: $key, prompt: Text("sk-ant-…").foregroundStyle(Color.muted)).textFieldStyle(.plain).padding(.horizontal, 14).frame(height: 32).glassInput().onSubmit(saveKey)
-                            Button(busy == "key" ? "Checking…" : "Save", action: saveKey).disabled(key.isEmpty || busy != nil)
+            ScrollView {
+                VStack(spacing: 0) {
+                    step("Containers", host.hasContainers ? "Installed" : busy == "containers" ? "Downloading 170 MB…" : "Apple’s free tool that runs the orbs. Its installer asks for your Mac password.", done: host.hasContainers) {
+                        if !host.hasContainers { Button("Install") { run("containers") { try await host.installContainers() } }.disabled(busy != nil) }
+                    }
+                    if !host.hasGit {
+                        step("Git", "Apple’s command line tools include it. This opens Apple’s installer.", done: false) { Button("Install") { host.installGit() } }
+                    }
+                    step("Projects", host.projects.isEmpty ? "Choose the folders of your Git repositories. He works on copies." : "He works on copies of these.", done: !host.projects.isEmpty) {
+                        Button("Add folder", action: choose)
+                    } more: {
+                        ForEach(host.projects, id: \.self) { folder in
+                            HStack {
+                                Label { Text(folder.lastPathComponent) } icon: { Image(systemName: "folder").foregroundStyle(Color.muted) }.help(folder.path)
+                                Spacer()
+                                Button("Remove \(folder.lastPathComponent)", systemImage: "xmark") { host.remove(folder) }.labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Color.muted)
+                            }
                         }
                     }
-                }
-                step("Projects", host.projects.isEmpty ? "Choose the folders of your Git repositories. He works on copies." : "He works on copies of these.", done: !host.projects.isEmpty) {
-                    Button("Add folder", action: choose)
-                } more: {
-                    ForEach(host.projects, id: \.self) { folder in
-                        HStack {
-                            Label { Text(folder.lastPathComponent) } icon: { Image(systemName: "folder").foregroundStyle(Color.muted) }.help(folder.path)
-                            Spacer()
-                            Button("Remove \(folder.lastPathComponent)", systemImage: "xmark") { host.remove(folder) }.labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Color.muted)
+                    ForEach(Account.allCases, id: \.self) { account in
+                        let done = host.keys[account] != nil
+                        step(account.name, done ? account == .claude ? account.bills : "Saved in your keychain" : host.keys.isEmpty ? "\(account.about). One of these is enough." : "Optional. \(account.about).", done: done) {
+                            Button(done ? "Change" : "Connect") { self.account = account }.accessibilityLabel("\(done ? "Change" : "Connect") \(account.name)")
                         }
                     }
                 }
             }
-            .background(Color.card, in: .rect(cornerRadius: Metric.card))
+            .scrollBounceBehavior(.basedOnSize).frame(maxHeight: 400).fixedSize(horizontal: false, vertical: true) // the title and buttons stay in reach in a small window
+            .background(Color.card).clipShape(.rect(cornerRadius: Metric.card))
             if let trouble { Label(trouble, systemImage: "exclamationmark.circle").foregroundStyle(Color.rose) }
             if let start {
                 HStack {
@@ -190,9 +197,9 @@ struct Preparation: View {
         }
         .font(.face(.sans, 14)).buttonBorderShape(.capsule)
         .padding(24).frame(width: 500).background(Color.ground)
+        .sheet(item: $account) { account in AccountSheet(account: account, connected: host.keys[account] != nil, host: ChatGPT.host(in: Host.folder)) { try await host.use($0, for: account) } }
         .task { while !Task.isCancelled { host.refresh(); try? await Task.sleep(for: .seconds(1)) } }
     }
-    private var keyDone: Bool { !host.key.isEmpty && !replacing }
 
     private func step(_ name: String, _ detail: String, done: Bool, @ViewBuilder action: () -> some View, @ViewBuilder more: () -> some View = { EmptyView() }) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -207,7 +214,7 @@ struct Preparation: View {
             }
             Group { more() }.padding(.leading, 29)
         }
-        .padding(16).overlay(alignment: .bottom) { if name != "Projects" { Color.rule.frame(height: 1).padding(.leading, 45) } }
+        .padding(16).overlay(alignment: .bottom) { if name != Account.allCases.last?.name { Color.rule.frame(height: 1).padding(.leading, 45) } }
     }
 
     private func run(_ name: String, _ work: @escaping () async throws -> Void) {
@@ -216,11 +223,6 @@ struct Preparation: View {
             defer { busy = nil }
             do { try await work() } catch { trouble = (error as? Host.Trouble)?.errorDescription ?? "That did not work. Is this Mac online?" }
         }
-    }
-    private func saveKey() {
-        let typed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty { return }
-        run("key") { try await host.use(key: typed); key = ""; replacing = false }
     }
     private func choose() {
         let panel = NSOpenPanel()

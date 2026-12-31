@@ -29,6 +29,7 @@ nonisolated struct Edit: Codable, Sendable { let verb: String, file: String, dif
 nonisolated struct Entry: Codable, Identifiable, Sendable {
     enum Kind: Codable, Sendable {
         case user(String), say(String), note(String)
+        case files([String]) // names of what the user attached
         case tool(verb: String, target: String, result: String)
         case edit(Edit)
         case question(Question)
@@ -40,13 +41,21 @@ nonisolated struct Entry: Codable, Identifiable, Sendable {
 }
 
 nonisolated struct AgentThread: Codable, Identifiable, Sendable {
-    let id: String, title: String, project: String, branch: String
+    let id: String
+    var title: String
+    let project: String, branch: String
     var status: Status, activity = "", log: [Entry]
     var changes: [Edit]? // the whole diff, when the agent has read it from the orb
+    var choice: Choice? // these are missing from threads saved by older versions
+    var spent: [Spending]?
+    var context: Int? // tokens in the last request
+    var pinned: Bool?
+    var archived: Bool?
+    var shipped: Bool? // nothing changed since his work was pushed, or added to a repository without a remote
 
-    init(id: String, title: String, project: String, branch: String, status: Status, activity: String = "", log: [Entry]) {
+    init(id: String, title: String, project: String, branch: String, status: Status, activity: String = "", choice: Choice? = nil, log: [Entry]) {
         self.id = id; self.title = title; self.project = project; self.branch = branch
-        self.status = status; self.activity = activity; self.log = log
+        self.status = status; self.activity = activity; self.choice = choice; self.log = log
     }
 
     var needsYou: Bool { [.asks, .stuck, .lost].contains(status) }
@@ -74,12 +83,19 @@ nonisolated struct AgentThread: Codable, Identifiable, Sendable {
     }
 }
 
-nonisolated func changedLines(_ edits: [Edit]) -> String {
+nonisolated func countedLines(_ edits: [Edit]) -> (added: Int, removed: Int) {
     let lines = edits.flatMap { $0.diff.split(separator: "\n") }
-    return "+\(lines.count { $0.hasPrefix("+") }) −\(lines.count { $0.hasPrefix("-") })"
+    return (lines.count { $0.hasPrefix("+") }, lines.count { $0.hasPrefix("-") })
+}
+nonisolated func changedLines(_ edits: [Edit]) -> String {
+    let lines = countedLines(edits)
+    return "+\(lines.added) −\(lines.removed)"
 }
 
-nonisolated struct Snapshot: Codable, Sendable { var projects: [String], threads: [AgentThread] }
+nonisolated struct Snapshot: Codable, Sendable {
+    var projects: [String], threads: [AgentThread], accounts: [Account]?
+    var host: String? // what OpenAI calls this machine
+}
 
 nonisolated enum Event: Codable, Sendable {
     case all(Snapshot)
@@ -88,11 +104,78 @@ nonisolated enum Event: Codable, Sendable {
 }
 
 // The app picks a new thread's id, so it can open the thread before the agent answers
-nonisolated struct NewThreadRequest: Codable, Sendable { let id: String, project: String, text: String, model: String }
-nonisolated struct ReplyRequest: Codable, Sendable { let text: String, model: String }
+nonisolated struct NewThreadRequest: Codable, Sendable { let id: String, project: String, text: String, model: String, account: Account?, effort: Effort?, files: [Attachment]? }
+nonisolated struct ReplyRequest: Codable, Sendable { let text: String, files: [Attachment]? }
+nonisolated struct Attachment: Codable, Sendable { let name: String, data: Data }
 nonisolated struct AnswerRequest: Codable, Sendable { let action: String }
 
+// Only what should change is set
+nonisolated struct EditRequest: Codable, Sendable {
+    var choice: Choice?, title: String?, pinned: Bool?, archived: Bool?
+}
+// What the buttons above the message box ask for
+nonisolated enum Chore: String, Codable, Sendable {
+    case ship, review, security, restack, rebase
+    var name: String { self == .security ? "Security Review" : rawValue.capitalized }
+}
+nonisolated struct ChoreRequest: Codable, Sendable { let chore: Chore, archive: Bool }
+nonisolated struct AccountRequest: Codable, Sendable { let account: Account, key: String? } // no key disconnects it
+
+// Who bills for the model
+nonisolated enum Account: String, Codable, CodingKeyRepresentable, CaseIterable, Sendable {
+    case claude, chatgpt, anthropic, openai, openrouter
+
+    var name: String {
+        switch self {
+        case .claude: "Claude plan"
+        case .chatgpt: "ChatGPT plan"
+        case .anthropic: "Anthropic API key"
+        case .openai: "OpenAI API key"
+        case .openrouter: "OpenRouter"
+        }
+    }
+    var company: String {
+        switch self {
+        case .claude, .anthropic: "Anthropic"
+        case .chatgpt, .openai: "OpenAI"
+        case .openrouter: "OpenRouter"
+        }
+    }
+    var isPlan: Bool { self == .claude || self == .chatgpt } // a subscription, so a request has no price of its own
+}
+
+nonisolated enum Effort: String, Codable, CaseIterable, Sendable {
+    case low, medium, high, max
+    var name: String { rawValue.capitalized }
+}
+
+nonisolated struct Choice: Codable, Hashable, Sendable {
+    var model = Models.names[0], account = Account.claude, effort = Effort.medium
+
+    // The nearest choice these accounts can pay for. One that works stays as it is.
+    func usable(with accounts: [Account]) -> Choice? {
+        for name in [model] + Models.names {
+            let payers = Models.accounts(for: name).filter(accounts.contains)
+            if let payer = payers.contains(account) ? account : payers.first { return Choice(model: name, account: payer, effort: effort) }
+        }
+        return nil
+    }
+}
+
+// What one model used on one account
+nonisolated struct Spending: Codable, Sendable {
+    let account: Account, model: String
+    var read = 0, cached = 0, wrote = 0 // tokens. Cached ones are part of read.
+    var cost: Double? = 0 // dollars, or nil once the account has not said
+}
+
 nonisolated enum Models {
-    static let names = ["Opus 5.6", "Sonnet 5.6", "Haiku 5.5"]
-    static func id(_ name: String) -> String { "claude-" + name.lowercased().replacing(" ", with: "-").replacing(".", with: "-") }
+    static let names = ["Opus 5.6", "Sonnet 5.6", "Haiku 5.5", "GPT-6.3 Astra", "GPT-6.2 Sol"]
+    static func isClaude(_ name: String) -> Bool { !name.hasPrefix("GPT") }
+    static func accounts(for name: String) -> [Account] { !names.contains(name) ? [] : isClaude(name) ? [.claude, .anthropic, .openrouter] : [.chatgpt, .openai, .openrouter] }
+    static func id(_ name: String, on account: Account) -> String {
+        let slug = name.lowercased().replacing(" ", with: "-")
+        if account == .openrouter { return (isClaude(name) ? "anthropic/claude-" : "openai/") + slug }
+        return isClaude(name) ? "claude-" + slug.replacing(".", with: "-") : slug
+    }
 }

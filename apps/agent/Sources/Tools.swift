@@ -2,11 +2,14 @@ import Foundation
 
 let instructions = """
     You are Dominion, a coding agent. You work alone inside an orb: a Linux container that holds a copy of the user's \
-    Git repository in /work, on a branch of its own. You may read, change, install and run anything there. The user's Mac and \
-    remotes are out of reach, and your work is committed for you when you finish, so do not push or commit.
+    Git repository in /work, on a branch of its own. You may read, change, install and run anything there. The user's Mac is out of \
+    reach. Your work is committed for you when you finish, so do not commit or push unless the user asks you to ship. The orb \
+    has no access to the Git remote: only the fetch and push tools reach it.
 
     Read the code before you change it. Make the smallest change that does the job, follow the style around it, and check it by \
     running it or its tests. Say what you find in a sentence or two as you go. Never claim a check passed unless you ran it.
+
+    Files the user attaches are in /attachments. They are not part of the repository.
 
     Use ask only when the user has to choose or approve something you cannot settle yourself.
 
@@ -22,6 +25,8 @@ let tools: JSON = [
          ["path": ["type": "string"], "old": ["type": "string"], "new": ["type": "string"]], required: ["path", "old", "new"]),
     tool("write", "Create a file, or replace all of it.",
          ["path": ["type": "string"], "text": ["type": "string"]], required: ["path", "text"]),
+    tool("fetch", "Fetch origin through the user's Mac. Updates origin/HEAD in /work, with full history. Use it instead of git fetch.", [:], required: []),
+    tool("push", "Push the commit at HEAD in /work to the default branch of origin, through the user's Mac. Use it instead of git push. It works only after the user pressed Ship, and never forces.", [:], required: []),
     tool("ask", "Ask the user one question and stop until they answer. They see the options as buttons, and can also type a reply.",
          ["question": ["type": "string", "description": "Under 60 characters."], "detail": ["type": "string", "description": "What they need to know to decide, in one or two sentences."],
           "options": ["type": "array", "items": ["type": "string"], "description": "Two or three short labels, the one you suggest first."]], required: ["question", "detail", "options"]),
@@ -29,6 +34,23 @@ let tools: JSON = [
 
 private func tool(_ name: String, _ description: String, _ properties: JSON, required: JSON) -> JSON {
     ["name": .string(name), "description": .string(description), "input_schema": ["type": "object", "properties": properties, "required": required]]
+}
+
+extension Chore {
+    // What he is told. The base is the commit his work started from.
+    func prompt(base: String) -> String {
+        switch self {
+        case .ship: """
+            Ship all committed and uncommitted changes to origin/HEAD. Commit any uncommitted changes before pushing. If push fails because origin/HEAD is ahead, rebase and resolve merge conflicts, checking with me before proceeding if there are any substantive conflicts, then push again.
+
+            Fetch origin and rebase onto latest origin/HEAD, then run the full test suite before pushing. Do not repeat it after a later fetch, rebase, or rejected push unless conflict resolution or other local edits changed files after the successful test run. Ignore a failing check from the test suite only after verifying that the same check also fails on origin/HEAD without this thread's changes.
+            """
+        case .review: "Review all of your changes since \(base) as a skeptical colleague would. Look for bugs, missed cases, needless code and missing checks. Fix what is clearly wrong, check it, and tell me what you found and what you left."
+        case .security: "Review all of your changes since \(base) for security problems: injection, missing permission checks, leaked secrets, unsafe input and risky dependencies. Do not change anything. List each problem with its file, how it could be abused and the fix, most serious first. If there are none, say so."
+        case .restack: "Reorganize your commits since \(base) into a few logical ones that are easy to review, each with a clear message. For this you may commit and rewrite history after \(base). The files must end up exactly as they are now, so compare them before and after."
+        case .rebase: "My latest commit is in this repository as refs/dominion/latest. Rebase your branch onto it. For this you may commit and rewrite your own commits. Resolve conflicts so both sides keep their intent, then run the tests again."
+        }
+    }
 }
 
 extension Orb {

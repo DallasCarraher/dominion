@@ -33,7 +33,8 @@ targets:
       - Dominion
       - ../agent/Sources/Threads.swift
       - ../agent/Sources/Setup.swift
-      - { path: ../../design/art, buildPhase: resources }
+      - { path: ../../design/art/night.webp, buildPhase: resources }
+      - { path: ../../design/art/wizard.png, buildPhase: resources }
     dependencies:
       - { target: dominion-agent, destinationFilters: [macOS], embed: true, codeSign: true, copy: { destination: executables } }
     info:
@@ -46,6 +47,9 @@ targets:
             100.64.0.0/10: { NSExceptionAllowsInsecureHTTPLoads: true }
             ts.net: { NSIncludesSubdomains: true, NSExceptionAllowsInsecureHTTPLoads: true }
         NSLocalNetworkUsageDescription: Dominion connects to the agent on your Mac.
+        NSCameraUsageDescription: Take a photo or video to show him what you mean.
+        NSMicrophoneUsageDescription: Dictate a message, or record a video with sound.
+        NSSpeechRecognitionUsageDescription: Your speech becomes the text of your message.
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:

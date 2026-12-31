@@ -1,8 +1,16 @@
 import SwiftUI
 
 struct Conversation: View {
-    let id: String, showFile: (String) -> Void
+    let id: String, showChanges: () -> Void
     @Environment(Service.self) private var service
+    #if os(iOS)
+    @AppStorage("alwaysShowComposer") private var alwaysShown = true
+    #else
+    private let alwaysShown = true
+    #endif
+    @State private var reading = false // scrolled up, with the composer out of the way
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var draft = Draft()
 
     var body: some View {
         if let thread = service.thread(id) {
@@ -12,9 +20,16 @@ struct Conversation: View {
                         row(entry.kind, thread).transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 6)), removal: .identity))
                     }
                     if thread.status == .asleep { StatusCard(status: .asleep, title: "This orb is asleep.", detail: "Its files are kept. Send a message and it wakes where it stopped.") }
-                    if thread.isBusy { Text(thread.activity + "…").font(.face(.sans, 13)).foregroundStyle(Color.muted) }
+                    if thread.isBusy {
+                        HStack(spacing: 10) { Sprite(frames: thread.status.frames); Text(thread.activity + "…").font(.face(.sans, 13)).foregroundStyle(Color.muted).lineLimit(2) }.accessibilityElement(children: .combine)
+                    }
                 }
                 .frame(maxWidth: 688, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 20).frame(maxWidth: .infinity)
+            }
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height + $0.contentInsets.bottom - $0.visibleRect.maxY } action: { _, below in
+                // Far apart, because hiding the composer changes the distance itself
+                if below > 260, !reading { reading = true } else if below < 40, reading { reading = false }
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
@@ -24,13 +39,20 @@ struct Conversation: View {
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
                     Trouble()
-                    if !thread.next.isEmpty {
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 8) { ForEach(thread.next, id: \.self) { action in Button(action.label) { service.answer(id, action) }.glass() } }
+                    if reading, !alwaysShown {
+                        Button("Show composer", systemImage: "chevron.down") { withAnimation(.glide) { position.scrollTo(edge: .bottom) } }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).controlSize(.large).frame(maxWidth: .infinity)
+                    } else {
+                        if !thread.edits.isEmpty || !thread.next.isEmpty {
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 8) {
+                                    if !thread.edits.isEmpty { ThreadPills(thread: thread, show: showChanges) }
+                                    ForEach(thread.next, id: \.self) { action in Button(action.label) { service.answer(id, action) }.glass().controlSize(.large) }
+                                }
+                            }
+                            .scrollIndicators(.hidden).scrollClipDisabled()
                         }
-                        .scrollIndicators(.hidden).scrollClipDisabled()
+                        Composer(draft: $draft, mode: thread.isBusy ? .busy : .idle, send: { service.reply(id, $0) }, stop: { service.stop(id) })
                     }
-                    Composer(mode: thread.isBusy ? .busy : .idle, send: { service.reply(id, $0, $1) }, stop: { service.stop(id) })
                 }
                 .frame(maxWidth: 688).padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 12).frame(maxWidth: .infinity)
             }
@@ -41,11 +63,12 @@ struct Conversation: View {
         switch kind {
         case .user(let text):
             Text(text).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 9).background(Color.raised, in: .rect(cornerRadius: 20)).padding(.leading, 48).frame(maxWidth: .infinity, alignment: .trailing)
+        case .files(let names): Attached(names: names, id: id).frame(maxWidth: .infinity, alignment: .trailing)
         case .say(let text): Text(text).font(.face(.serif, 17)).lineSpacing(5).textSelection(.enabled)
         case .note(let text): Text(text).font(.face(.sans, 13)).foregroundStyle(Color.muted)
         case .tool(let verb, let target, let result): line(verb, target, result)
         case .edit(let edit):
-            Button { showFile(edit.file) } label: { line(edit.verb, edit.file, changedLines([edit])).contentShape(.rect) }.buttonStyle(.plain)
+            Button(action: showChanges) { line(edit.verb, edit.file, changedLines([edit])).contentShape(.rect) }.buttonStyle(.plain)
         case .question(let q):
             if let outcome = q.outcome { Settled(question: q, outcome: outcome) } else {
                 StatusCard(status: q.status, title: q.title, detail: q.detail, live: true) {
@@ -109,18 +132,16 @@ struct StatusCard<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            Art.image(status.art).resizable().scaledToFit().frame(maxHeight: 116).padding(.horizontal, 6).padding(.vertical, 10)
-                .frame(width: Metric.touch ? 96 : 120).frame(minHeight: 136, maxHeight: .infinity, alignment: .bottom).background(Plate(color: status.plate))
-                .accessibilityHidden(true)
+        HStack(alignment: .top, spacing: 12) {
+            Sprite(frames: status.frames)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.face(.serifMedium, 18))
                 Text(detail).font(.face(.sans, 14)).foregroundStyle(Color.muted)
                 actions
             }
-            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.leading, 12).padding(.trailing, 16).padding(.vertical, 12)
         .background(Color.card).clipShape(.rect(cornerRadius: Metric.card))
         .overlay { if live { RoundedRectangle(cornerRadius: Metric.card).strokeBorder(status == .asks ? Color.copper : .rose) } }
     }
@@ -128,87 +149,72 @@ struct StatusCard<Actions: View>: View {
 
 struct NewThread: View {
     @State var project: String
-    let opened: (String) -> Void
+    let connect: () -> Void, opened: (String) -> Void
     @Environment(Service.self) private var service
+    @AppStorage("choice") private var saved = Data()
+    @State private var draft = Draft()
+
+    // The last choice, or the nearest one that a connected account can pay for
+    private var choice: Choice? { ((try? JSONDecoder().decode(Choice.self, from: saved)) ?? Choice()).usable(with: service.accounts) }
 
     var body: some View {
         VStack(spacing: 14) {
             Spacer(minLength: 0)
-            Art.image("wake").resizable().scaledToFit().frame(maxHeight: 240).padding(16).frame(maxWidth: 384).background(Plate(color: Status.waking.plate)).clipShape(.rect(cornerRadius: 28)).accessibilityHidden(true)
+            Sprite(size: 96)
             Text("What should he work on?").font(.face(.serif, 30)).tracking(-0.6).multilineTextAlignment(.center)
-            Menu {
-                Picker("Project", selection: $project) { ForEach(service.projects, id: \.self, content: Text.init) }.pickerStyle(.inline)
-            } label: { HStack { Text(project); Image(systemName: "chevron.down").font(.system(size: 11)) } }
-                .menuStyle(.button).glass().buttonBorderShape(.capsule).controlSize(Metric.touch ? .regular : .large).menuIndicator(.hidden).fixedSize().accessibilityLabel("Project, \(project)")
             Spacer(minLength: 0)
             Trouble()
-            Composer(mode: .new, send: { opened(service.create(project, $0, $1)) }, stop: {})
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Menu {
+                        Picker("Project", selection: $project) { ForEach(service.projects, id: \.self, content: Text.init) }.pickerStyle(.inline)
+                    } label: { Label(project, systemImage: "folder") }.accessibilityLabel("Project, \(project)")
+                    if let choice {
+                        Menu {
+                            ModelChoices(choice: choice, pick: { saved = (try? JSONEncoder().encode($0)) ?? Data() }, connect: connect)
+                        } label: { Label(choice.model, systemImage: "sparkle") }.accessibilityLabel("Model, \(choice.model), \(choice.account.name), \(choice.effort.name) effort").menuOrder(.fixed)
+                    } else {
+                        Button("Connect a model", systemImage: "sparkle", action: connect).tint(.copper)
+                    }
+                }
+                .font(.face(.sansMedium, 14)).lineLimit(1).menuStyle(.button).glass().buttonBorderShape(.capsule).controlSize(Metric.touch ? .regular : .large).menuIndicator(.hidden)
+                Composer(draft: $draft, mode: .new, blocked: choice == nil, send: { if let choice { opened(service.create(project, $0, choice)) } }, stop: {})
+            }
         }
         .frame(maxWidth: 688).padding(.horizontal, 16).padding(.bottom, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.ground)
     }
 }
 
-struct Composer: View {
-    enum Mode { case new, busy, idle }
-    let mode: Mode, send: (String, String) -> Void, stop: () -> Void
-    @State private var text = ""
-    @AppStorage("model") private var model = Models.names[0]
-    @FocusState private var focused: Bool
-    private var typed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
+// What the user attached. The agent keeps the files, so they load when they are shown.
+struct Attached: View {
+    let names: [String], id: String
+    @Environment(Service.self) private var service
+    @State private var loaded: [String: Data] = [:]
     var body: some View {
-        VStack(spacing: 0) {
-            TextField("Message", text: $text, prompt: Text(mode == .new ? "Describe a task" : mode == .busy ? "Add something while he works" : "Reply").foregroundStyle(Color.muted), axis: .vertical)
-                .textFieldStyle(.plain).lineLimit(1...7).focused($focused).tint(.copper).padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 4)
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
-                    if !typed.isEmpty { submit() }
-                    return .handled
-                }
-                .accessibilityIdentifier("message")
-            HStack {
-                Menu {
-                    Picker("Model", selection: $model) { ForEach(Models.names, id: \.self, content: Text.init) }.pickerStyle(.inline)
-                } label: { HStack(spacing: 6) { Text(model); Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)) }.font(.face(.sans, 13)).foregroundStyle(Color.muted).frame(minHeight: Metric.touch ? 44 : 28).contentShape(.rect) }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("Model, \(model)")
-                Spacer()
-                // A filled circle, since glass on glass blurs together
-                Button(action: submit) { Image(systemName: stops ? "stop.fill" : "arrow.up").font(.system(size: Metric.touch ? 16 : 13, weight: .bold)).foregroundStyle(ready ? Color.ground : .muted).frame(width: Metric.touch ? 20 : 14, height: Metric.touch ? 20 : 14) }
-                    .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(typed.isEmpty ? (stops ? .ink : .raised) : .copper)
-                    .accessibilityLabel(stops ? "Stop" : mode == .new ? "Start" : "Send")
+        HStack(spacing: 8) { ForEach(names, id: \.self) { FileChip(name: $0, data: loaded[$0]) } }
+            .task(id: names) {
+                for name in names where ["jpg", "jpeg", "png", "gif", "webp"].contains((name as NSString).pathExtension.lowercased()) { loaded[name] = await service.file(name, in: id) }
             }
-            .padding(.leading, 18).padding([.trailing, .bottom], 8)
-        }
-        .contentShape(.rect).onTapGesture { focused = true }
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 26))
-        #if os(macOS)
-        .onAppear { if mode == .new { focused = true } } // a phone would cover the wizard with its keyboard
-        #endif
-    }
-    private var stops: Bool { mode == .busy && typed.isEmpty }
-    private var ready: Bool { stops || !typed.isEmpty }
-    private func submit() {
-        if typed.isEmpty { if mode == .busy { stop() }; return }
-        let message = typed
-        text = ""; focused = false; send(message, model)
     }
 }
 
 struct Details: View {
-    let id: String, close: (() -> Void)?
+    enum Tab: String, CaseIterable { case changes = "Changes", orb = "Orb", usage = "Usage" }
+    let id: String
+    @Binding var tab: Tab
+    let close: (() -> Void)?
     @Environment(Service.self) private var service
-    @State private var tab = "Changes"
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Picker("Show", selection: $tab) { ForEach(["Changes", "Orb"], id: \.self, content: Text.init) }.pickerStyle(.segmented).labelsHidden().tint(.edge)
+                Picker("Show", selection: $tab) { ForEach(Tab.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented).labelsHidden().tint(.edge)
                 if let close { Button("Close", systemImage: "xmark", action: close).labelStyle(.iconOnly).glass().buttonBorderShape(.circle) }
             }
             .padding(.horizontal, 16).padding(.top, close == nil ? 10 : 22).padding(.bottom, 4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let thread = service.thread(id) { if tab == "Orb" { facts(thread) } else { changes(thread) } }
+                    if let thread = service.thread(id) { switch tab { case .changes: changes(thread); case .orb: facts(thread); case .usage: usage(thread) } }
                 }
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -239,9 +245,54 @@ struct Details: View {
     }
     private func facts(_ thread: AgentThread) -> some View {
         VStack(spacing: 0) {
-            ForEach([("Status", thread.status.name), ("Power", thread.status == .lost ? "Gone" : thread.isBusy ? "On" : "Off, files kept"), ("Project", thread.project), ("Branch", thread.branch)], id: \.0) { name, value in
-                HStack { Text(name).foregroundStyle(Color.muted).frame(width: 90, alignment: .leading); Text(value); Spacer() }.padding(.vertical, 10).overlay(alignment: .bottom) { Color.rule.frame(height: 1) }
+            ForEach([("Machine", service.machine), ("Size", "4 GB of memory"), ("Status", thread.status.name), ("Power", thread.status == .lost ? "Gone" : thread.isBusy ? "On" : "Off, files kept"), ("Project", thread.project), ("Branch", thread.branch)], id: \.0) { name, value in
+                HStack { Text(name).foregroundStyle(Color.muted).frame(width: 90, alignment: .leading); Text(value).textSelection(.enabled); Spacer(minLength: 0) }.padding(.vertical, 10).overlay(alignment: .bottom) { Color.rule.frame(height: 1) }
             }
         }
+    }
+
+    // The machine and the model apart, each with who bills for it
+    private func usage(_ thread: AgentThread) -> some View {
+        let spent = thread.spent ?? [], sum = spent.compactMap(\.cost).reduce(0, +), known = spent.allSatisfy { $0.cost != nil }
+        return VStack(alignment: .leading, spacing: 18) {
+            Text(spent.isEmpty ? "Nothing used yet" : spent.allSatisfy(\.account.isPlan) ? "Covered by your plan" : "\(known ? "About" : "At least") \(money(sum)) for this thread").font(.face(.serif, 24))
+            VStack(spacing: 0) {
+                cost(service.machine, "It runs on your own machine", "Free")
+                ForEach(Array(spent.enumerated()), id: \.offset) { _, part in
+                    Color.rule.frame(height: 1)
+                    cost(part.model, part.account.bills, part.account.isPlan ? "Your plan" : part.cost.map(money) ?? "See \(part.account.company)")
+                }
+            }
+            .background(Color.card, in: .rect(cornerRadius: Metric.card))
+            if let context = thread.context {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack { Text("Context").font(.face(.sansMedium, 15)); Spacer(); Text("\(context.formatted(.number.notation(.compactName))) of 1M tokens").foregroundStyle(Color.muted) }
+                    ProgressView(value: min(Double(context) / 1_000_000, 1)).tint(.copper)
+                }
+            }
+            if !spent.isEmpty {
+                let read = spent.reduce(0) { $0 + $1.read }, cached = spent.reduce(0) { $0 + $1.cached }, wrote = spent.reduce(0) { $0 + $1.wrote }
+                VStack(spacing: 0) {
+                    cost("Tokens read", "\((Double(cached) / Double(max(read, 1))).formatted(.percent.precision(.fractionLength(0)))) from cache, which costs less", read.formatted())
+                    Color.rule.frame(height: 1)
+                    cost("Tokens written", nil, wrote.formatted())
+                }
+                .background(Color.card, in: .rect(cornerRadius: Metric.card))
+                if !spent.allSatisfy(\.account.isPlan) { Text("Amounts use the list prices of Anthropic and OpenAI. OpenRouter reports its own.").font(.face(.sans, 13)).foregroundStyle(Color.muted) }
+                if spent.contains(where: { $0.account == .chatgpt }) { Link("Manage usage in ChatGPT", destination: URL(string: "https://chatgpt.com/settings/usage")!).font(.face(.sansMedium, 15)).foregroundStyle(Color.ink) }
+            }
+        }
+    }
+    private func money(_ amount: Double) -> String { amount > 0 && amount < 0.01 ? "under $0.01" : amount.formatted(.currency(code: "USD")) }
+    private func cost(_ name: String, _ detail: String?, _ value: String) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.face(.sansMedium, 15))
+                if let detail { Text(detail).font(.face(.sans, 13)).foregroundStyle(Color.muted) }
+            }
+            Spacer()
+            Text(value).foregroundStyle(Color.muted)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12).accessibilityElement(children: .combine)
     }
 }
