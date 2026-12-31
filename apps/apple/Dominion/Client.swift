@@ -126,9 +126,9 @@ struct Client: View {
             Button("Stop", systemImage: "stop.circle") { service.stop(thread.id) }.disabled(!thread.isBusy)
         }
         Menu {
-            ModelChoices(choice: choice, pick: { service.edit(thread.id, EditRequest(choice: $0)) }, connect: { connecting = true })
+            ModelChoices(choice: choice, accounts: service.home(of: thread.id).accounts, pick: { service.edit(thread.id, EditRequest(choice: $0)) }, connect: { connecting = true })
         } label: { Label("Model", systemImage: "sparkle"); Text("\(choice.model) · \(choice.effort.name)") }
-        Button { show(.orb) } label: { Label("Orb", systemImage: "circle.circle"); Text("\(service.machine) · \(thread.status == .lost ? "Gone" : thread.isBusy ? "Awake" : "Asleep")") }
+        Button { show(.orb) } label: { Label("Orb", systemImage: "circle.circle"); Text("\(service.home(of: thread.id).machine) · \(thread.status == .lost ? "Gone" : thread.isBusy ? "Awake" : "Asleep")") }
         Button { show(.usage) } label: { Label("Usage and Cost", systemImage: "chart.bar"); Text(choice.account.bills) }
         Button { show(.changes) } label: { Label("Changes", systemImage: "plus.forwardslash.minus"); Text(thread.edits.isEmpty ? "None yet" : changedLines(thread.edits)) }
         Button("Rename…", systemImage: "pencil") { name = thread.title; renaming = true }

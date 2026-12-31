@@ -37,6 +37,12 @@ struct Connections: View {
     @Environment(Service.self) private var service
     @Environment(\.dismiss) private var dismiss
     @State private var open: Account?
+    @State private var spot: Machine?
+    @State private var flying = false
+    @State private var pairing = false
+
+    private var fleet: Fleet? { service as? Fleet }
+    private var machine: Service { service.machines.first { $0.kind == spot } ?? service.machines.first ?? service } // whose models are shown
 
     var body: some View {
         ScrollView {
@@ -47,15 +53,25 @@ struct Connections: View {
                     Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).controlSize(.large).keyboardShortcut(.cancelAction)
                 }
                 group("Machines", "Where he works.") {
-                    CheckRow(name: service.machine, detail: service.offline ? "Not answering. Is it awake, with Dominion open?" : "Free. Works while it is awake with Dominion open", done: !service.offline) {
-                        if !service.isLocal { Button("Disconnect") { dismiss(); signOut() } }
+                    let mac = service.machines.first { $0.kind == .mac }, fly = service.machines.first { $0.kind == .fly }
+                    CheckRow(name: mac?.machine ?? "Your Mac", detail: mac?.offline == true ? "Not answering. Is it awake, with Dominion open?" : "Free. Works while it is awake with Dominion open", done: mac?.offline == false) {
+                        if mac == nil { Button("Set up") { pairing = true }.accessibilityLabel("Set up your Mac") } else if mac?.isLocal == false { Button("Disconnect") { remove(.mac) } }
+                    }
+                    if fleet != nil {
+                        CheckRow(name: "Fly.io", detail: fly == nil ? "Works while your Mac is off, in your own Fly.io account" : fly?.offline == true ? "Not answering" : fly?.cloud?.github == nil ? "Connect GitHub next, so he can get your code" : fly?.projects.isEmpty == true ? "Choose projects next" : "Fly.io bills you", done: fly?.offline == false && fly?.projects.isEmpty == false) {
+                            Button(fly == nil ? "Set up" : "Change") { flying = true }.accessibilityLabel("\(fly == nil ? "Set up" : "Change") Fly.io")
+                        }
+                        .overlay(alignment: .top) { Color.rule.frame(height: 1) }
                     }
                 }
-                group("Models", "What he thinks with. You bring these, and Dominion never charges for them.") {
+                if service.machines.count > 1 {
+                    Picker("Models on", selection: Binding { machine.kind } set: { spot = $0 }) { ForEach(service.machines, id: \.kind) { Text($0.machine).tag($0.kind) } }.pickerStyle(.segmented).labelsHidden().padding(.bottom, -10)
+                }
+                group("Models" + (service.machines.count > 1 ? " on \(machine.machine)" : ""), "What he thinks with. You bring these, and Dominion never charges for them.") {
                     ForEach(Account.allCases, id: \.self) { account in
-                        let done = service.accounts.contains(account)
-                        CheckRow(name: account.name, detail: done ? account.bills : account.about, done: done) {
-                            Button(done ? "Change" : "Set up") { open = account }.accessibilityLabel("\(done ? "Change" : "Set up") \(account.name)")
+                        let done = machine.accounts.contains(account)
+                        CheckRow(name: account.name, detail: done ? account.bills : account == .claude && machine.kind == .fly ? "Works only on your Mac for now" : account.about, done: done) {
+                            Button(done ? "Change" : "Set up") { open = account }.disabled(account == .claude && machine.kind == .fly).accessibilityLabel("\(done ? "Change" : "Set up") \(account.name)")
                         }
                         .overlay(alignment: .top) { if account != Account.allCases.first { Color.rule.frame(height: 1) } }
                     }
@@ -65,8 +81,16 @@ struct Connections: View {
         }
         .buttonBorderShape(.capsule).background(Color.ground).frame(minWidth: Metric.touch ? nil : 460, minHeight: Metric.touch ? nil : 420)
         .sheet(item: $open) { account in
-            AccountSheet(account: account, connected: service.accounts.contains(account), host: service.host, demo: service is Demo) { try await service.connect(account, $0) }
+            AccountSheet(account: account, connected: machine.accounts.contains(account), host: machine.host, place: machine.kind, demo: service is Demo) { try await machine.connect(account, $0) }
         }
+        .sheet(isPresented: $flying) {
+            let fly = service.machines.first { $0.kind == .fly } as? Remote
+            FlySheet(remote: fly, connected: { fleet?.add($0) }, disconnect: fly == nil ? nil : { remove(.fly) })
+        }
+        .sheet(isPresented: $pairing) { MacSheet { fleet?.add($0) } }
+    }
+    private func remove(_ kind: Machine) {
+        if fleet?.remove(kind) != true { dismiss(); signOut() }
     }
     private func group(_ name: String, _ about: String, @ViewBuilder rows: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -77,6 +101,44 @@ struct Connections: View {
     }
 }
 extension Account: Identifiable { var id: Self { self } }
+extension Machine { var symbol: String { self == .fly ? "cloud" : "desktopcomputer" } }
+
+// Adds a Mac later, for someone who started on Fly.io
+struct MacSheet: View {
+    let connected: (Remote) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var address = ""
+    @State private var code = ""
+    @State private var busy = false
+    @State private var trouble: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Your Mac").font(.face(.serif, 26))
+            Text("Open Dominion on your Mac and press the phone button. Enter the address and code it shows. Tailscale must be on, here and there.").foregroundStyle(Color.muted).fixedSize(horizontal: false, vertical: true)
+            input("Your Mac’s address", $address); input("Code", $code)
+            Button(action: connect) { Text(busy ? "Connecting…" : "Connect").frame(maxWidth: .infinity).foregroundStyle(busy || address.isEmpty || code.isEmpty ? Color.muted : .ground) }.glass(primary: true).disabled(busy || address.isEmpty || code.isEmpty)
+            if let trouble { Label(trouble, systemImage: "exclamationmark.circle").foregroundStyle(Color.rose).fixedSize(horizontal: false, vertical: true) }
+            Spacer(minLength: 0)
+        }
+        .font(.face(.sans, 15)).controlSize(.large).buttonBorderShape(.capsule).padding(24).padding(.top, Metric.touch ? 10 : 0).frame(width: Metric.touch ? nil : 380).background(Color.ground)
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+    private func input(_ name: String, _ text: Binding<String>) -> some View {
+        TextField(name, text: text, prompt: Text(name).foregroundStyle(Color.muted)).textFieldStyle(.plain).autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never).keyboardType(.URL)
+            #endif
+            .padding(.horizontal, 20).frame(height: Metric.touch ? 50 : 38).glassInput()
+    }
+    private func connect() {
+        busy = true; trouble = nil
+        Task {
+            defer { busy = false }
+            do { connected(try await Remote.mac(address, code)); dismiss() } catch { trouble = error.localizedDescription }
+        }
+    }
+}
 
 // A step that is done or still to do
 struct CheckRow<Actions: View>: View {
@@ -100,6 +162,7 @@ struct CheckRow<Actions: View>: View {
 // Connects one model account: with an approval page, with a pasted key, or by turning on the user's own Claude Code
 struct AccountSheet: View {
     let account: Account, connected: Bool, host: String
+    var place = Machine.mac // where the key is kept
     var demo = false // nothing is really connected
     let save: (String?) async throws -> Void
     @Environment(\.dismiss) private var dismiss
@@ -138,7 +201,7 @@ struct AccountSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(account.name).font(.face(.serif, 26))
                 Text("\(account.about). Dominion adds no charge.").foregroundStyle(Color.muted)
-                Text(account == .claude ? "Dominion never sees your Claude sign-in." : "The \(account.isPlan ? "sign-in" : "key") stays in your Mac’s keychain. Orbs never see it.").foregroundStyle(Color.muted)
+                Text(account == .claude ? "Dominion never sees your Claude sign-in." : "The \(account.isPlan ? "sign-in" : "key") stays \(place == .mac ? "in your Mac’s keychain" : "on your own Fly.io machine"). Orbs never see it.").foregroundStyle(Color.muted)
             }
             .fixedSize(horizontal: false, vertical: true)
             if account == .claude {
@@ -230,13 +293,12 @@ struct PlanNote: View {
 
 // The model, who pays for it and how hard he thinks. For use inside a menu.
 struct ModelChoices: View {
-    let choice: Choice, pick: (Choice) -> Void, connect: () -> Void
-    @Environment(Service.self) private var service
+    let choice: Choice, accounts: [Account], pick: (Choice) -> Void, connect: () -> Void
 
     var body: some View {
-        let payers = Models.accounts(for: choice.model).filter(service.accounts.contains)
+        let payers = Models.accounts(for: choice.model).filter(accounts.contains)
         Picker("Model", selection: part(\.model)) {
-            ForEach(Models.names.filter { Models.accounts(for: $0).contains(where: service.accounts.contains) }, id: \.self, content: Text.init)
+            ForEach(Models.names.filter { Models.accounts(for: $0).contains(where: accounts.contains) }, id: \.self, content: Text.init)
         }
         .pickerStyle(.inline).labelsHidden()
         if payers.count > 1 {
@@ -251,7 +313,7 @@ struct ModelChoices: View {
         Binding { choice[keyPath: path] } set: { value in
             var next = choice
             next[keyPath: path] = value
-            pick(next.usable(with: service.accounts) ?? next)
+            pick(next.usable(with: accounts) ?? next)
         }
     }
 }

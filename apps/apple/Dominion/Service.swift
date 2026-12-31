@@ -1,7 +1,9 @@
 import Security
 import SwiftUI
 
-// What the screens read and call. Demo scripts it, and Remote talks to the agent on a Mac.
+enum Machine: String { case mac, fly }
+
+// What the screens read and call. Demo scripts it, Remote talks to the agent on one machine, and Fleet holds every Remote.
 @Observable class Service {
     var projects: [String] = []
     var threads: [AgentThread] = []
@@ -12,8 +14,12 @@ import SwiftUI
 
     struct Problem { let text: String, retry: (() -> Void)? }
 
+    var cloud: Cloud? // what the agent says about itself when it runs away from a Mac
+    var kind: Machine { .mac }
     var isLocal: Bool { false } // the agent runs on this machine
-    var machine: String { isLocal ? "This Mac" : "Your Mac" }
+    var machine: String { kind == .fly ? "Fly.io" : isLocal ? "This Mac" : "Your Mac" }
+    var machines: [Service] { [self] }
+    func home(of id: String?) -> Service { self } // the machine a thread runs on
 
     func create(_ project: String, _ draft: Draft, _ choice: Choice) -> String { "" }
     func reply(_ id: String, _ draft: Draft) {}
@@ -37,12 +43,15 @@ import SwiftUI
 
 @Observable final class Remote: Service {
     struct Refused: LocalizedError { let errorDescription: String? }
-    private let address: URL
-    private let code: String
+    let address: URL, code: String
+    private let place: Machine
     @ObservationIgnored private var feed: Task<Void, Never>?
+    @ObservationIgnored private var heard = false
 
-    init(address: URL, code: String) { self.address = address; self.code = code }
-    override var isLocal: Bool { address.host() == "127.0.0.1" }
+    init(address: URL, code: String, kind: Machine = .mac) { self.address = address; self.code = code; place = kind }
+    override var kind: Machine { place }
+    override var isLocal: Bool { place == .mac && address.host() == "127.0.0.1" }
+    private var spoken: String { place == .fly ? "Fly.io" : "your Mac" }
 
     static func url(_ text: String) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,24 +59,40 @@ import SwiftUI
         return url
     }
 
+    static func mac(_ address: String, _ code: String) async throws -> Remote {
+        guard let url = url(address), !code.isEmpty else { throw Refused(errorDescription: "Enter the address and code your Mac shows.") }
+        let remote = Remote(address: url, code: code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        do { try await remote.connect() }
+        catch let refused as Refused { throw refused }
+        catch { throw Refused(errorDescription: "No answer from \(address). Check that Dominion is open on your Mac, and that Tailscale is on.") }
+        return remote
+    }
+
     // Returns once the threads have arrived, then keeps listening
     func connect() async throws {
         var events = try await open().makeAsyncIterator()
-        while threads.isEmpty && projects.isEmpty {
+        while !heard {
             guard let line = try await events.next() else { throw Refused(errorDescription: "The agent closed the connection.") }
             take(line)
         }
+        offline = false
+        feed?.cancel()
         feed = Task { [weak self] in
             do { while let line = try await events.next() { self?.take(line) } } catch {}
-            while !Task.isCancelled {
-                self?.offline = true
-                try? await Task.sleep(for: .seconds(1))
-                do {
-                    guard let lines = try await self?.open() else { return }
-                    self?.offline = false
-                    for try await line in lines { self?.take(line) }
-                } catch {}
-            }
+            await self?.listen()
+        }
+    }
+    // Keeps trying, for a machine that does not answer now
+    func follow() { feed?.cancel(); offline = true; feed = Task { [weak self] in await self?.listen() } }
+    private func listen() async {
+        while !Task.isCancelled {
+            offline = true
+            try? await Task.sleep(for: .seconds(1))
+            do {
+                let lines = try await open()
+                offline = false
+                for try await line in lines { take(line) }
+            } catch {}
         }
     }
     override func close() { feed?.cancel() }
@@ -85,7 +110,18 @@ import SwiftUI
     override func connect(_ account: Account, _ key: String?) async throws {
         do { try await deliver(body("accounts", AccountRequest(account: account, key: key))) }
         catch let refused as Refused { throw refused }
-        catch { throw Refused(errorDescription: "That did not reach your Mac.") }
+        catch { throw Refused(errorDescription: "That did not reach \(spoken).") }
+    }
+    func connect(github token: String?) async throws { try await deliver(body("github", GitHubRequest(token: token))) }
+    func change(_ repository: String, add: Bool) async throws {
+        var request = body("projects", ProjectRequest(repository: repository, add: add))
+        request.timeoutInterval = 600 // a big project takes a while to copy
+        try await deliver(request)
+    }
+    func repositories() async throws -> [String] {
+        let (data, response) = try await URLSession.shared.data(for: request("repositories"))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw refusal(data) }
+        return try JSONDecoder().decode([String].self, from: data)
     }
     override func file(_ name: String, in id: String) async -> Data? {
         guard let (data, response) = try? await URLSession.shared.data(for: request("threads/\(id)/files/\(name)")), (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
@@ -121,19 +157,22 @@ import SwiftUI
         Task {
             do { try await deliver(request) }
             catch let refused as Refused { problem = Problem(text: refused.localizedDescription, retry: nil) }
-            catch { problem = Problem(text: "That did not reach your Mac.") { [weak self] in self?.send(request) } }
+            catch { problem = Problem(text: "That did not reach \(spoken).") { [weak self] in self?.send(request) } }
         }
     }
     private func deliver(_ request: URLRequest) async throws {
         let (data, response) = try await URLSession.shared.data(for: request)
         if (response as? HTTPURLResponse)?.statusCode == 202 { return }
+        throw refusal(data)
+    }
+    private func refusal(_ data: Data) -> Refused {
         struct Reply: Decodable { struct Detail: Decodable { let message: String }; let error: Detail }
-        throw Refused(errorDescription: (try? JSONDecoder().decode(Reply.self, from: data).error.message) ?? "The agent did not accept that. Is Dominion up to date on your Mac?")
+        return Refused(errorDescription: (try? JSONDecoder().decode(Reply.self, from: data).error.message) ?? "The agent did not accept that. Is Dominion up to date on \(spoken)?")
     }
     private func take(_ line: String) {
         guard line.hasPrefix("data:"), let event = try? JSONDecoder().decode(Event.self, from: Data(line.dropFirst(5).utf8)) else { return }
         switch event {
-        case .all(let all): projects = all.projects; threads = all.threads; accounts = all.accounts ?? [.anthropic]; host = all.host ?? ""
+        case .all(let all): projects = all.projects; threads = all.threads; accounts = all.accounts ?? [.anthropic]; host = all.host ?? ""; cloud = all.cloud; heard = true
         case .thread(let thread):
             withAnimation(.message) {
                 if let i = threads.firstIndex(where: { $0.id == thread.id }) { threads[i] = thread } else { threads.insert(thread, at: 0) }
@@ -145,14 +184,15 @@ import SwiftUI
     }
 }
 
-// The address and code to reconnect with
+// The address and code to reconnect with, for each machine
 enum Saved {
-    static func read() -> (address: String, code: String)? {
-        let parts = Keychain.read("agent")?.split(separator: "\n").map(String.init) ?? []
-        return parts.count == 2 ? (parts[0], parts[1]) : nil
+    private static func name(_ kind: Machine) -> String { kind == .mac ? "agent" : kind.rawValue }
+    static func read(_ kind: Machine) -> Remote? {
+        let parts = Keychain.read(name(kind))?.split(separator: "\n").map(String.init) ?? []
+        return parts.count == 2 ? Remote.url(parts[0]).map { Remote(address: $0, code: parts[1], kind: kind) } : nil
     }
-    static func write(_ address: String, _ code: String) { Keychain.write("agent", "\(address)\n\(code)") }
-    static func clear() { Keychain.clear("agent") }
+    static func write(_ remote: Remote) { Keychain.write(name(remote.kind), "\(remote.address.absoluteString)\n\(remote.code)") }
+    static func clear(_ kind: Machine) { Keychain.clear(name(kind)) }
 }
 
 enum Keychain {

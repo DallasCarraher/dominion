@@ -52,7 +52,7 @@ struct Root: View {
         #endif
     }
 
-    private func leave() { service?.close(); Saved.clear(); service = nil; arrived = false; opened = 0; link = nil }
+    private func leave() { service?.close(); Saved.clear(.mac); Saved.clear(.fly); service = nil; arrived = false; opened = 0; link = nil }
     private func enter(_ service: Service) {
         self.service = service
         if calm { opened = 1; arrived = true; return }
@@ -91,6 +91,8 @@ struct Login: View {
     @State private var connecting = false
     @State private var attempt: Task<Void, Never>?
     @State private var typing = Metric.touch // a Mac runs its own agent unless you type another address
+    @State private var flying = false
+    @State private var fly: Remote? // set up just now, with GitHub and projects still to come
     #if os(macOS)
     @State private var preparing = false
     #endif
@@ -117,10 +119,13 @@ struct Login: View {
         .clipped()
         .onAppear {
             if link != nil { return }
-            if let saved = Saved.read() { (address, code) = saved; typing = true; connect(); return }
+            let fly = Saved.read(.fly), mac = Saved.read(.mac)
             #if os(macOS)
-            if Host.shared.ready { host() }
+            if mac == nil, Host.shared.ready { return host(with: fly) }
             #endif
+            if let mac { (address, code) = (mac.address.absoluteString, mac.code); typing = true }
+            let saved = [mac, fly].compactMap(\.self)
+            if !saved.isEmpty { resume(saved) }
         }
         // Fills in the form and waits for you, because any web page can open a link
         .onChange(of: link, initial: true) {
@@ -128,8 +133,14 @@ struct Login: View {
             attempt?.cancel()
             address = "\(host):\(parts.port ?? 4242)"; code = given; trouble = nil; connecting = false
         }
+        .sheet(isPresented: $flying, onDismiss: {
+            guard let fly else { return }
+            let mac = Saved.read(.mac)
+            mac?.follow()
+            enter(Fleet([mac, fly].compactMap(\.self)))
+        }) { FlySheet(remote: fly, connected: { Saved.write($0); fly = $0 }, disconnect: nil) }
         #if os(macOS)
-        .sheet(isPresented: $preparing) { Preparation(start: host) }
+        .sheet(isPresented: $preparing) { Preparation { host() } }
         #endif
     }
 
@@ -146,6 +157,7 @@ struct Login: View {
             }
             if let trouble { Label(trouble, systemImage: "exclamationmark.circle").font(.face(.sans, 14)).padding(.horizontal, 18).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).glassEffect(.regular.tint(.rose.opacity(0.35)), in: .rect(cornerRadius: Metric.card)) }
             Button(action: begin) { Text(connecting ? "Connecting…" : typing ? "Connect" : "Start on this Mac").frame(maxWidth: .infinity).foregroundStyle(Color.ground) }.glass(primary: true).disabled(connecting)
+            Button { flying = true } label: { Text("Use Fly.io instead").frame(maxWidth: .infinity) }.glass().disabled(connecting)
             Button { enter(Demo()) } label: { Text("Look around the demo").frame(maxWidth: .infinity) }.glass()
             #if os(macOS)
             Button(typing ? "Use this Mac" : "Use an agent on another Mac") { typing.toggle(); trouble = nil }.buttonStyle(.plain).font(.face(.sans, 14)).shadow(color: .ground, radius: 5).frame(maxWidth: .infinity).disabled(connecting)
@@ -165,14 +177,25 @@ struct Login: View {
     }
 
     private func connect() {
-        guard let url = Remote.url(address), !code.isEmpty else { trouble = "Enter the address and code your Mac shows."; return }
-        let remote = Remote(address: url, code: code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         open {
-            do { try await remote.connect() }
-            catch let refused as Remote.Refused { throw refused }
-            catch { throw Remote.Refused(errorDescription: "No answer from \(address). Check that Dominion is open on your Mac, and that Tailscale is on.") }
-            if !Task.isCancelled { Saved.write(address, code) }
-            return remote
+            let remote = try await Remote.mac(address, code)
+            if !Task.isCancelled { Saved.write(remote) }
+            let fly = Saved.read(.fly)
+            fly?.follow()
+            return Fleet([remote, fly].compactMap(\.self))
+        }
+    }
+    // Opens as soon as one machine answers. The others join when they do.
+    private func resume(_ saved: [Remote]) {
+        open {
+            let answered = await withTaskGroup(of: Remote?.self) { group in
+                for remote in saved { group.addTask { (try? await remote.connect()) == nil ? nil : remote } }
+                for await one in group { if let one { return one as Remote? } }
+                return nil
+            }
+            guard answered != nil else { throw Remote.Refused(errorDescription: saved.count > 1 ? "Neither your Mac nor Fly.io answers." : saved[0].kind == .fly ? "Fly.io does not answer. Are you online?" : "Your Mac does not answer. Check that Dominion is open there, and that Tailscale is on.") }
+            for remote in saved where remote.offline || remote.host.isEmpty { remote.follow() }
+            return Fleet(saved)
         }
     }
     private func open(_ work: @escaping () async throws -> Service) {
@@ -195,6 +218,12 @@ struct Login: View {
         connect()
     }
     #if os(macOS)
-    private func host() { open { try await Host.shared.start() } }
+    private func host(with fly: Remote? = Saved.read(.fly)) {
+        open {
+            let remote = try await Host.shared.start()
+            fly?.follow()
+            return Fleet([remote, fly].compactMap(\.self))
+        }
+    }
     #endif
 }

@@ -39,7 +39,7 @@ struct Conversation: View {
             .background(Color.ground)
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Trouble()
+                    Trouble(machine: service.home(of: id))
                     if reading, !alwaysShown {
                         Button("Show composer", systemImage: "chevron.down") { withAnimation(.glide) { position.scrollTo(edge: .bottom) } }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).controlSize(.large).frame(maxWidth: .infinity)
                     } else {
@@ -93,6 +93,7 @@ struct Conversation: View {
 
 // Something did not reach the agent, or the connection dropped
 struct Trouble: View {
+    var machine: Service? // the one this screen is about, or all of them
     @Environment(Service.self) private var service
     var body: some View {
         if let problem = service.problem {
@@ -102,8 +103,8 @@ struct Trouble: View {
                 Button("Dismiss", systemImage: "xmark") { service.problem = nil }.labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(Color.muted).padding(6)
             }
             .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8).background(Color.card, in: .rect(cornerRadius: Metric.card)).overlay { RoundedRectangle(cornerRadius: Metric.card).strokeBorder(Color.rose) }
-        } else if service.offline {
-            Text("Your Mac is not answering. Reconnecting…").font(.face(.sans, 13)).foregroundStyle(Color.muted)
+        } else if (machine ?? service).offline {
+            Text("\(machine?.machine ?? service.machines.first?.machine ?? "Your Mac") is not answering. Reconnecting…").font(.face(.sans, 13)).foregroundStyle(Color.muted)
         }
     }
 }
@@ -154,10 +155,16 @@ struct NewThread: View {
     let connect: () -> Void, opened: (String) -> Void
     @Environment(Service.self) private var service
     @AppStorage("choice") private var saved = Data()
+    @AppStorage("machine") private var preferred = Machine.mac
     @State private var draft = Draft()
 
+    // The last machine, or one that has this project and answers
+    private var machine: Service {
+        let able = service.machines.filter { $0.projects.contains(project) }
+        return able.first { $0.kind == preferred && !$0.offline } ?? able.first { !$0.offline } ?? able.first ?? service
+    }
     // The last choice, or the nearest one that a connected account can pay for
-    private var choice: Choice? { ((try? JSONDecoder().decode(Choice.self, from: saved)) ?? Choice()).usable(with: service.accounts) }
+    private var choice: Choice? { ((try? JSONDecoder().decode(Choice.self, from: saved)) ?? Choice()).usable(with: machine.accounts) }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -165,15 +172,23 @@ struct NewThread: View {
             Sprite(size: 96)
             Text("What should he work on?").font(.face(.serif, 30)).tracking(-0.6).multilineTextAlignment(.center)
             Spacer(minLength: 0)
-            Trouble()
+            Trouble(machine: machine)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Menu {
+                    if project.isEmpty { Button("Choose a project", systemImage: "folder", action: connect).tint(.copper) } else { Menu {
                         Picker("Project", selection: $project) { ForEach(service.projects, id: \.self, content: Text.init) }.pickerStyle(.inline)
-                    } label: { Label(project, systemImage: "folder") }.accessibilityLabel("Project, \(project)")
+                    } label: { Label(project, systemImage: "folder") }.accessibilityLabel("Project, \(project)") }
+                    if service.machines.count > 1 {
+                        Menu {
+                            ForEach(service.machines, id: \.kind) { other in
+                                let has = other.projects.contains(project)
+                                Toggle(isOn: Binding { other.kind == machine.kind } set: { _ in preferred = other.kind }) { Text(other.machine); if other.offline { Text("Not answering") } else if !has { Text("Does not have \(project)") } }.disabled(!has || other.offline)
+                            }
+                        } label: { Label(machine.machine, systemImage: machine.kind.symbol) }.accessibilityLabel("Machine, \(machine.machine)").menuOrder(.fixed)
+                    }
                     if let choice {
                         Menu {
-                            ModelChoices(choice: choice, pick: { saved = (try? JSONEncoder().encode($0)) ?? Data() }, connect: connect)
+                            ModelChoices(choice: choice, accounts: machine.accounts, pick: { saved = (try? JSONEncoder().encode($0)) ?? Data() }, connect: connect)
                         } label: { Label(choice.model, systemImage: "sparkle") }.accessibilityLabel("Model, \(choice.model), \(choice.account.name), \(choice.effort.name) effort").menuOrder(.fixed)
                     } else {
                         Button("Connect a model", systemImage: "sparkle", action: connect).tint(.copper)
@@ -181,10 +196,11 @@ struct NewThread: View {
                 }
                 .font(.face(.sansMedium, 14)).lineLimit(1).menuStyle(.button).glass().buttonBorderShape(.capsule).controlSize(Metric.touch ? .regular : .large).menuIndicator(.hidden)
                 if choice?.account == .chatgpt { PlanNote() }
-                Composer(draft: $draft, mode: .new, blocked: choice == nil, send: { if let choice { opened(service.create(project, $0, choice)) } }, stop: {})
+                Composer(draft: $draft, mode: .new, blocked: choice == nil || project.isEmpty, send: { if let choice { opened(machine.create(project, $0, choice)) } }, stop: {})
             }
         }
         .frame(maxWidth: 688).padding(.horizontal, 16).padding(.bottom, 12).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.ground)
+        .onChange(of: service.projects) { if project.isEmpty { project = service.projects.first ?? "" } }
     }
 }
 
@@ -248,7 +264,7 @@ struct Details: View {
     }
     private func facts(_ thread: AgentThread) -> some View {
         VStack(spacing: 0) {
-            ForEach([("Machine", service.machine), ("Size", "4 GB of memory"), ("Status", thread.status.name), ("Power", thread.status == .lost ? "Gone" : thread.isBusy ? "On" : "Off, files kept"), ("Project", thread.project), ("Branch", thread.branch)], id: \.0) { name, value in
+            ForEach([("Machine", service.home(of: id).machine), ("Size", "4 GB of memory"), ("Status", thread.status.name), ("Power", thread.status == .lost ? "Gone" : thread.isBusy ? "On" : "Off, files kept"), ("Project", thread.project), ("Branch", thread.branch)], id: \.0) { name, value in
                 HStack { Text(name).foregroundStyle(Color.muted).frame(width: 90, alignment: .leading); Text(value).textSelection(.enabled); Spacer(minLength: 0) }.padding(.vertical, 10).overlay(alignment: .bottom) { Color.rule.frame(height: 1) }
             }
         }
@@ -260,7 +276,8 @@ struct Details: View {
         return VStack(alignment: .leading, spacing: 18) {
             Text(spent.isEmpty ? "Nothing used yet" : spent.allSatisfy(\.account.isPlan) ? "Covered by your plan" : "\(known ? "About" : "At least") \(money(sum)) for this thread").font(.face(.serif, 24))
             VStack(spacing: 0) {
-                cost(service.machine, "It runs on your own machine", "Free")
+                let home = service.home(of: id)
+                cost(home.machine, home.kind == .fly ? "Fly.io bills you while he works" : "It runs on your own machine", home.kind == .fly ? "See Fly.io" : "Free")
                 ForEach(Array(spent.enumerated()), id: \.offset) { _, part in
                     Color.rule.frame(height: 1)
                     cost(part.model, part.account.bills, part.account.isPlan ? "Your plan" : part.cost.map(money) ?? "See \(part.account.company)")
