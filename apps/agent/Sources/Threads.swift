@@ -100,7 +100,7 @@ nonisolated struct Snapshot: Codable, Sendable {
     var host: String? // what OpenAI calls this machine
     var cloud: Cloud? // set when the agent runs by itself, away from a Mac
 }
-nonisolated struct Cloud: Codable, Sendable { let github: String? } // who is signed in
+nonisolated struct Cloud: Codable, Sendable { let github: String?, shell: String? } // who is signed in to GitHub, and where SSH opens a shell
 nonisolated struct GitHubRequest: Codable, Sendable { let token: String? } // no token disconnects it
 nonisolated struct ProjectRequest: Codable, Sendable { let repository: String, add: Bool } // owner/name
 

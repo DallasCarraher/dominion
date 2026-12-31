@@ -79,7 +79,7 @@ let agent = try Agent(
     model: Model(keys: keys),
     machine: environment["SPRITES_TOKEN"].map { .fly(Sprites(token: $0)) } ?? .local((environment["DOMINION_CONTAINER"] ?? "container").split(separator: " ").map(String.init)),
     image: environment["DOMINION_IMAGE"] ?? "docker.io/library/node:24",
-    folder: folder, address: "http://\(host):\(port)", projects: projects, vault: vault,
+    folder: folder, address: "http://\(cloud ? "127.0.0.1" : host):\(port)", projects: projects, vault: vault,
     tell: { change in if managed { say(String(decoding: (try? JSONEncoder().encode(change)) ?? Data(), as: UTF8.self)) } }) // the app keeps it in the keychain
 
 // Attached files arrive inside the request, so it can be larger than usual
@@ -151,8 +151,6 @@ func routes() -> Router<Context> {
     }
     router.post("accounts") { request, context in
         let change = try await request.decode(as: AccountRequest.self, context: context), old = await agent.key(for: change.account)
-        // Claude Code would need the user to sign in on the Sprite itself
-        if cloud, change.account == .claude, change.key != nil { throw Agent.Refusal(text: "A Claude plan works only on your Mac for now. On Fly.io, use an API key or OpenRouter for Claude.") }
         if let key = change.key { try await change.account.check(key) }
         await agent.use(change.key, for: change.account)
         if change.key == nil, change.account == .chatgpt { try await old.flatMap(ChatGPT.init)?.revoke() }

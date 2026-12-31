@@ -11,6 +11,7 @@ extension Account {
         case .openrouter: "Claude, GPT and other models from one balance"
         }
     }
+    func about(on place: Machine) -> String { self == .claude && place == .fly ? "Runs Claude Code on your Fly.io machine, on the plan you sign in to there" : about }
     var bills: String {
         switch self {
         case .claude: "Uses your Claude plan"
@@ -70,8 +71,8 @@ struct Connections: View {
                 group("Models" + (service.machines.count > 1 ? " on \(machine.machine)" : ""), "What he thinks with. You bring these, and Dominion never charges for them.") {
                     ForEach(Account.allCases, id: \.self) { account in
                         let done = machine.accounts.contains(account)
-                        CheckRow(name: account.name, detail: done ? account.bills : account == .claude && machine.kind == .fly ? "Works only on your Mac for now" : account.about, done: done) {
-                            Button(done ? "Change" : "Set up") { open = account }.disabled(account == .claude && machine.kind == .fly).accessibilityLabel("\(done ? "Change" : "Set up") \(account.name)")
+                        CheckRow(name: account.name, detail: done ? account.bills : account.about(on: machine.kind), done: done) {
+                            Button(done ? "Change" : "Set up") { open = account }.accessibilityLabel("\(done ? "Change" : "Set up") \(account.name)")
                         }
                         .overlay(alignment: .top) { if account != Account.allCases.first { Color.rule.frame(height: 1) } }
                     }
@@ -81,7 +82,7 @@ struct Connections: View {
         }
         .buttonBorderShape(.capsule).background(Color.ground).frame(minWidth: Metric.touch ? nil : 460, minHeight: Metric.touch ? nil : 420)
         .sheet(item: $open) { account in
-            AccountSheet(account: account, connected: machine.accounts.contains(account), host: machine.host, place: machine.kind, demo: service is Demo) { try await machine.connect(account, $0) }
+            AccountSheet(account: account, connected: machine.accounts.contains(account), host: machine.host, place: machine.kind, shell: machine.cloud?.shell, demo: service is Demo) { try await machine.connect(account, $0) }
         }
         .sheet(isPresented: $flying) {
             let fly = service.machines.first { $0.kind == .fly } as? Remote
@@ -163,6 +164,7 @@ struct CheckRow<Actions: View>: View {
 struct AccountSheet: View {
     let account: Account, connected: Bool, host: String
     var place = Machine.mac // where the key is kept
+    var shell: String? // where SSH reaches that machine
     var demo = false // nothing is really connected
     let save: (String?) async throws -> Void
     @Environment(\.dismiss) private var dismiss
@@ -178,7 +180,7 @@ struct AccountSheet: View {
         Group { if welcome { greeting } else { form } }
             .font(.face(.sans, 15)).controlSize(.large).buttonBorderShape(.capsule).padding(24).padding(.top, Metric.touch ? 10 : 0)
             .frame(width: Metric.touch ? nil : 380).background(Color.ground)
-            .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            .presentationDetents(account == .claude && place == .fly ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
             #if os(macOS)
             .overlay(alignment: .topTrailing) { Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).keyboardShortcut(.cancelAction).padding(14) }
             #endif
@@ -200,11 +202,19 @@ struct AccountSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(account.name).font(.face(.serif, 26))
-                Text("\(account.about). Dominion adds no charge.").foregroundStyle(Color.muted)
+                Text("\(account.about(on: place)). Dominion adds no charge.").foregroundStyle(Color.muted)
                 Text(account == .claude ? "Dominion never sees your Claude sign-in." : "The \(account.isPlan ? "sign-in" : "key") stays \(place == .mac ? "in your Mac’s keychain" : "on your own Fly.io machine"). Orbs never see it.").foregroundStyle(Color.muted)
             }
             .fixedSize(horizontal: false, vertical: true)
-            if account == .claude {
+            if account == .claude, place == .fly {
+                if !connected {
+                    Guide(number: 1, title: "Open a shell there", detail: "Run this in Terminal on a computer, or in an SSH app on your phone. The first time, it shows a link to approve you on Fly.io.")
+                    Command(text: "ssh \(shell ?? "dominion--default--your-org@sprites.dev")")
+                    Guide(number: 2, title: "Sign in to Claude Code", detail: "Run this in that shell. Open the link it prints, sign in with Anthropic, and paste the code back into the shell.")
+                    Command(text: "claude auth login")
+                    Button { run { try await save("on") } } label: { wide(busy ? "Checking…" : "Use my Claude plan") }.glass(primary: true).disabled(busy)
+                }
+            } else if account == .claude {
                 if !connected { Button { run { try await save("on") } } label: { wide(busy ? "Checking…" : "Use my Claude plan") }.glass(primary: true).disabled(busy) }
                 Text("Sign in to Claude Code first: open Terminal on your Mac and run \(Text("claude auth login").font(.face(.mono, 14)).foregroundStyle(Color.ink))").foregroundStyle(Color.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 Link(destination: account.page) { Text("Get Claude Code").frame(maxWidth: .infinity) }.foregroundStyle(Color.ink)

@@ -95,29 +95,30 @@ nonisolated struct ChatGPT: Codable, Sendable {
 }
 
 #if !os(iOS)
-// The user's own Claude Code, as Anthropic publishes it. The user signs in to it, and Dominion never sees that sign-in:
+// The user's own Claude Code, as Anthropic publishes it, on the Mac or on their Fly.io machine. The user signs in to it, and Dominion never sees that sign-in:
 // Anthropic does not let other apps offer Claude login or use a plan directly.
 // https://code.claude.com/docs/en/legal-and-compliance
 nonisolated enum ClaudeCode {
+    static var place: String { CommandLine.arguments.contains("--cloud") ? "Fly.io" : "your Mac" }
     // An app opened from the Finder does not have the user's PATH
     static var program: String? {
         let environment = ProcessInfo.processInfo.environment, home = FileManager.default.homeDirectoryForCurrentUser.path
         let folders = (environment["PATH"] ?? "").split(separator: ":").map(String.init) + ["\(home)/.local/bin", "\(home)/.claude/local", "/opt/homebrew/bin", "/usr/local/bin"]
         return ([environment["DOMINION_CLAUDE"]].compactMap { $0 } + folders.map { $0 + "/claude" }).first(where: FileManager.default.isExecutableFile)
     }
-    // Without keys, which Claude Code would use instead of the plan
-    static var environment: [String: String] { ProcessInfo.processInfo.environment.filter { !["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].contains($0.key) } }
+    // Without keys, which Claude Code would use instead of the plan, and without the one that reaches the orbs
+    static var environment: [String: String] { ProcessInfo.processInfo.environment.filter { !["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "SPRITES_TOKEN"].contains($0.key) } }
 
     static func check() async throws {
-        guard let program else { throw Account.Rejected(errorDescription: "Claude Code is not installed on your Mac.") }
+        guard let program else { throw Account.Rejected(errorDescription: "Claude Code is not installed on \(place).") }
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(filePath: program); process.arguments = ["auth", "status"]; process.environment = environment
         process.standardInput = FileHandle.nullDevice; process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
         try process.run()
         let data = await Task.detached { pipe.fileHandleForReading.readDataToEndOfFile() }.value
         struct Status: Decodable { let loggedIn: Bool, authMethod: String }
-        guard let status = try? JSONDecoder().decode(Status.self, from: data), status.loggedIn else { throw Account.Rejected(errorDescription: "Claude Code is not signed in. In Terminal on your Mac, run claude auth login. Then try again.") }
-        guard ["claude.ai", "oauth_token"].contains(status.authMethod) else { throw Account.Rejected(errorDescription: "Claude Code on your Mac is signed in without a plan. In Terminal, run claude auth login. Then try again.") }
+        guard let status = try? JSONDecoder().decode(Status.self, from: data), status.loggedIn else { throw Account.Rejected(errorDescription: "Claude Code is not signed in on \(place). Run claude auth login there, then try again.") }
+        guard ["claude.ai", "oauth_token"].contains(status.authMethod) else { throw Account.Rejected(errorDescription: "Claude Code on \(place) is signed in without a plan. Run claude auth login there, then try again.") }
     }
 }
 #endif

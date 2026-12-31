@@ -50,7 +50,7 @@ struct FlySetup {
     private static let environment = ProcessInfo.processInfo.environment
     private static let server = environment["SPRITES_URL"] ?? "https://api.sprites.dev"
     private static let program = environment["DOMINION_AGENT_URL"] ?? "https://github.com/DallasCarraher/dominion/releases/download/agent-0.1.0/dominion-agent-linux-x86_64.gz"
-    private static let sum = environment["DOMINION_AGENT_SUM"] ?? "82266e6ab3f413d056e0182946bff0d51a6abeda06574937a2a9358c20a165f0"
+    private static let sum = environment["DOMINION_AGENT_SUM"] ?? "89e1d2d453be9e937afa8e9daa88f0187aac2e04eee9bdb66ec88bdaba891a7b"
     private static let name = "dominion"
 
     struct Trouble: LocalizedError { let errorDescription: String? }
@@ -63,8 +63,10 @@ struct FlySetup {
         guard let inner = inner["token"] as? String else { throw Trouble(errorDescription: "Fly.io did not make a token for Dominion.") }
 
         progress("Creating a Sprite for Dominion")
-        do { _ = try await call("POST", "sprites", ["name": Self.name, "config": ["max_cpus": 2, "max_ram_gb": 2]]) }
+        do { _ = try await call("POST", "sprites", ["name": Self.name, "config": ["max_cpus": 2, "max_ram_gb": 4]]) } // Claude Code asks for 4 GB. Fly.io bills what is used.
         catch let refused as Refused where refused.status == 409 {} // it is already there, so this repairs or updates it
+
+        guard let place = try await call("GET", "sprites/\(Self.name)")["organization"] as? String else { throw Trouble(errorDescription: "Fly.io did not say which organization the Sprite is in.") }
 
         progress("Installing Dominion there")
         try await shell(#"""
@@ -72,12 +74,15 @@ struct FlySetup {
             ldconfig -p | grep -q 'libcurl.so.4 ' && command -v git >/dev/null || { sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git libcurl4t64 ca-certificates; } >&2
             curl -fsSL "$PROGRAM" -o agent.gz; echo "$SUM  agent.gz" | sha256sum -c - >&2; gunzip -f agent.gz; chmod 700 agent
             printf %s "$TOKEN" > sprites
-            printf '%s\n' '#!/bin/bash' 'cd "$(dirname "$0")"' 'export SPRITES_TOKEN=$(cat sprites)' 'exec ./agent --cloud' > start; chmod 700 start
-            """#, ["PROGRAM": Self.program, "SUM": Self.sum, "TOKEN": inner])
+            printf %s "$SHELL_AT" > shell
+            printf '%s\n' '#!/bin/bash' 'cd "$(dirname "$0")"' 'export SPRITES_TOKEN=$(cat sprites) DOMINION_SHELL=$(cat shell) DOMINION_CLAUDE=~/.local/bin/claude' 'exec ./agent --cloud' > start; chmod 700 start
+            # For a Claude plan: the newest Claude Code, from Anthropic. Everything else works without it.
+            curl -fsSL "$CLAUDE" | bash >&2 || true
+            """#, ["PROGRAM": Self.program, "SUM": Self.sum, "TOKEN": inner, "CLAUDE": "https://claude.ai/install.sh", "SHELL_AT": "\(Self.name)--default--\(place)@sprites.dev"])
 
         progress("Starting him")
-        let place = try await shell(#"cd ~/dominion && pwd"#).trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = try await call("PUT", "sprites/\(Self.name)/services/http", ["endpoint": ["port": 8080, "protocol": "http"], "restart": "always", "process": ["argv": [place + "/start"]]])
+        let folder = try await shell(#"cd ~/dominion && pwd"#).trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try await call("PUT", "sprites/\(Self.name)/services/http", ["endpoint": ["port": 8080, "protocol": "http"], "restart": "always", "process": ["argv": [folder + "/start"]]])
         _ = try? await call("POST", "sprites/\(Self.name)/services/http/restart")
         // Open to the internet, because Fly.io's own sign-in is for browsers. The agent answers only to its code.
         _ = try await call("PUT", "sprites/\(Self.name)", ["url_settings": ["auth": "public"]])
@@ -162,9 +167,9 @@ struct FlySheet: View {
     }
 
     @ViewBuilder private var connectFly: some View {
-        guide(1, "Create a token", "In your Fly.io dashboard, open Sprites, then Tokens, and create one without an expiry.")
+        Guide(number: 1, title: "Create a token", detail: "In your Fly.io dashboard, open Sprites, then Tokens, and create one without an expiry.")
         Link(destination: URL(string: "https://fly.io/dashboard/personal/sprites/tokens")!) { Text("Open Fly.io").frame(maxWidth: .infinity) }.glass()
-        guide(2, "Paste it here", "It is used once to set up Dominion, and is not kept.")
+        Guide(number: 2, title: "Paste it here", detail: "It is used once to set up Dominion, and is not kept.")
         secret("Fly.io token", $token, "fm2_…") { setUp() }
         primary(step ?? "Set up on Fly.io", token) { setUp() }
         Text("He takes one small machine for himself and one for each thread. They sleep when he is not working. Fly.io’s Free plan allows 3 in all.").font(.face(.sans, 13)).foregroundStyle(Color.muted)
@@ -213,12 +218,6 @@ struct FlySheet: View {
             .task(id: step == nil) { if repositories == nil, trouble == nil { load(remote) } } // waits for the token check to end
     }
 
-    private func guide(_ number: Int, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text("\(number)").font(.face(.sansBold, 14)).frame(width: 26, height: 26).background(Color.raised, in: .circle)
-            VStack(alignment: .leading, spacing: 2) { Text(title).font(.face(.sansMedium, 16)); Text(detail).foregroundStyle(Color.muted) }
-        }
-    }
     private func secret(_ name: String, _ text: Binding<String>, _ example: String, _ done: @escaping () -> Void) -> some View {
         SecureField(name, text: text, prompt: Text(example).foregroundStyle(Color.muted)).textFieldStyle(.plain).padding(.horizontal, 20).frame(height: Metric.touch ? 50 : 38).glassInput().onSubmit(done).disabled(step != nil)
     }
@@ -245,5 +244,41 @@ struct FlySheet: View {
             defer { step = nil }
             do { try await work() } catch { trouble = error.localizedDescription }
         }
+    }
+}
+
+// One numbered step to do somewhere else
+struct Guide: View {
+    let number: Int, title: String, detail: String
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)").font(.face(.sansBold, 14)).frame(width: 26, height: 26).background(Color.raised, in: .circle)
+            VStack(alignment: .leading, spacing: 2) { Text(title).font(.face(.sansMedium, 16)); Text(detail).foregroundStyle(Color.muted) }
+        }
+    }
+}
+
+// A command to run somewhere else. Press it to copy.
+struct Command: View {
+    let text: String
+    @State private var copied = false
+    var body: some View {
+        Button {
+            #if os(iOS)
+            UIPasteboard.general.string = text
+            #else
+            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+            #endif
+            copied = true
+            Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+        } label: {
+            HStack(spacing: 10) {
+                Text(text).font(.face(.mono, 13)).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: copied ? "checkmark" : "doc.on.doc").foregroundStyle(Color.muted)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12).background(Color.card, in: .rect(cornerRadius: Metric.card)).contentShape(.rect)
+        }
+        .buttonStyle(.plain).accessibilityLabel("Copy \(text)").accessibilityValue(copied ? "Copied" : "")
     }
 }

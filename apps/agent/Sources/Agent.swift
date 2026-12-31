@@ -163,7 +163,7 @@ actor Agent {
         listener.onTermination = { _ in Task { await self.drop(id) } }
         return stream
     }
-    func snapshot() -> Snapshot { Snapshot(projects: names, threads: order.compactMap { records[$0]?.thread }, accounts: Account.allCases.filter { model.keys[$0] != nil }, host: host, cloud: hosted ? Cloud(github: github?.login) : nil) }
+    func snapshot() -> Snapshot { Snapshot(projects: names, threads: order.compactMap { records[$0]?.thread }, accounts: Account.allCases.filter { model.keys[$0] != nil }, host: host, cloud: hosted ? Cloud(github: github?.login, shell: ProcessInfo.processInfo.environment["DOMINION_SHELL"]) : nil) }
 
     func start(_ request: NewThreadRequest) throws {
         guard projects[request.project] != nil else { throw Refusal(text: "There is no project called \(request.project).") }
@@ -426,7 +426,7 @@ actor Agent {
     // Lets Claude Code work until it stops, and returns the last thing it said
     private func runClaudeCode(_ id: String, _ orb: Orb, _ choice: Choice) async throws -> (said: Entry, words: String) {
         guard model.keys[.claude] != nil else { throw Failure(title: "Your Claude plan is not connected.", detail: "Connect it again, or choose another account from this thread’s menu.") }
-        do { try await ClaudeCode.check() } catch let rejected as Account.Rejected { throw Failure(title: "Your Claude plan cannot be used now.", detail: rejected.localizedDescription) }
+        try await ClaudeCode.ready()
         guard let record = records[id], let last = record.messages.last else { throw CancellationError() }
         // Its own session continues if nobody else has worked on the thread since
         let known = record.session.flatMap { $0.known == record.messages.count - 1 ? $0.id : nil }, session = known ?? UUID().uuidString.lowercased()

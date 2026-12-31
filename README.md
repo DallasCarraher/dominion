@@ -31,7 +31,16 @@ Threads then run while your Mac is off, or without a Mac. Fly.io bills you.
 1. Press Use Fly.io instead, or open Connections later.
 2. Create a token on Fly.io's [Sprites tokens page](https://fly.io/dashboard/personal/sprites/tokens), without an expiry, and paste it. The app uses it once and does not keep it.
 3. Create a [GitHub token](https://github.com/settings/personal-access-tokens/new) for the repositories he may use, with Contents set to read and write, and choose your projects.
-4. Connect a model. Each machine has its own accounts. A Claude plan works only on a Mac for now.
+4. Connect a model. Each machine has its own accounts.
+
+For a Claude plan, sign in to Claude Code on the `dominion` machine once. The app shows the two commands, to run in Terminal or an SSH app:
+
+```sh
+ssh dominion--default--<your Fly.io organization>@sprites.dev
+claude auth login
+```
+
+Dominion has no field for that sign-in on purpose. Anthropic lets you sign in to its own Claude Code there, and does not let other apps handle the sign-in. To end it, run `claude auth logout` in the same place.
 
 The agent runs on one of Fly.io's [Sprites](https://docs.fly.io/sprites/), named `dominion`, and each orb is another. Fly.io's Free plan allows 3 Sprites, so the agent and two threads. Your keys and GitHub token are files on the agent's Sprite, which orbs cannot reach. That Sprite's address is open to the internet, and the agent answers only to the code your app holds.
 
@@ -76,6 +85,6 @@ He starts from your last commit, so uncommitted changes stay behind. Inside the 
 
 Ship asks him to commit, rebase onto `origin/HEAD`, run the tests and push to the default branch. The orb itself cannot reach your remote. The agent fetches and pushes for him with your Mac's own Git login, or your GitHub token on Fly.io, pushes only after you press Ship, and never forces. Your checkout stays as it is. If a project has no `origin`, Ship adds his branch to the repository on your Mac.
 
-With a Claude plan, Claude Code runs on your Mac with its own tools turned off, so it too can only act inside the orb.
+With a Claude plan, Claude Code runs beside the agent, on your Mac or your Fly.io machine, with its own tools turned off, so it too can only act inside the orb.
 
 Orbs sleep when he stops working. To delete one, run `container rm dominion-<thread id>`, or delete the Sprite of that name in your Fly.io dashboard. Threads are in `~/Library/Application Support/Dominion` on a Mac, and on the `dominion` Sprite on Fly.io.

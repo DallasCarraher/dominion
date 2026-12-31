@@ -1,7 +1,7 @@
 import Foundation
 
 // Runs the user's Claude Code for a thread that uses their Claude plan. Claude Code thinks and decides on its own. Its built-in
-// tools are off, because they would act on the Mac. It gets the orb's tools from the agent instead.
+// tools are off, because they would act on the machine that keeps the keys. It gets the orb's tools from the agent instead.
 extension ClaudeCode {
     enum Update {
         case text(String) // his message so far
@@ -11,10 +11,10 @@ extension ClaudeCode {
     struct Forgotten: Error {} // Claude Code deletes old sessions
 
     static func run(_ content: [JSON], session: String, resume: Bool, choice: Choice, folder: URL, tools: (address: String, secret: String), on actor: isolated Agent, update: (Update) async -> Void) async throws {
-        guard let program else { throw Failure(title: "Claude Code is not installed on your Mac.", detail: "Install it, or choose another account from this thread’s menu.") }
+        guard let program else { throw Failure(title: "Claude Code is not installed on \(place).", detail: "Install it, or choose another account from this thread’s menu.") }
         let work = folder.appending(path: "claude"), encoder = JSONEncoder()
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        // Files, because every program on the Mac can read a command's arguments
+        // Files, because every program on the machine can read a command's arguments
         let setup = folder.appending(path: "claude-\(session).setup"), input = folder.appending(path: "claude-\(session).input")
         defer { for file in [setup, input] { try? FileManager.default.removeItem(at: file) } }
         let server: JSON = ["type": "http", "url": .string(tools.address), "headers": ["Authorization": .string("Bearer " + tools.secret)], "timeout": 2_000_000]
@@ -67,7 +67,14 @@ extension ClaudeCode {
         if problem.contains("No conversation found") { throw Forgotten() }
         guard let result = reader.result else { throw Failure(title: "Claude Code stopped.", detail: problem.isEmpty ? "Exit code \(code)" : problem.lastLines) }
         if result["subtype"]?.string == "error_max_turns" { throw Failure(title: "He has taken 200 steps.", detail: "He paused so a loop cannot use up your plan.") }
-        if result["is_error"]?.flag == true { throw Failure(title: "Claude Code could not go on.", detail: result["result"]?.string ?? result["errors"]?.array.compactMap(\.string).joined(separator: "\n") ?? "") }
+        if result["is_error"]?.flag == true {
+            try await ready() // a sign-in that has ended is why, if it is gone now
+            throw Failure(title: "Claude Code could not go on.", detail: result["result"]?.string ?? result["errors"]?.array.compactMap(\.string).joined(separator: "\n") ?? "")
+        }
+    }
+    // Before he starts, in words for the thread
+    static func ready() async throws {
+        do { try await check() } catch let rejected as Account.Rejected { throw Failure(title: "Your Claude plan cannot be used now.", detail: rejected.localizedDescription) }
     }
 
     // Puts one message together from the lines Claude Code prints. It prints each block of a message on its own.
