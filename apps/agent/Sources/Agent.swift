@@ -23,7 +23,10 @@ actor Agent {
     struct Refusal: Error { let text: String }
 
     private var model: Model
-    private let runtime: [String], image: String, folder: URL, address: String, host: String
+    private let machine: Machine, image: String, folder: URL, address: String, host: String
+    private let vault: Vault? // only when no Mac app is there to keep the accounts
+    private var github: GitHub?
+    private var holding: Task<Void, Never>?
     private let tell: @Sendable (AccountRequest) -> Void // tells the Mac app about an account that changed here
     private var renewal: Task<Void, any Error>?
     private var runners: [String: (secret: String, failure: Failure?)] = [:] // threads that Claude Code works on now
@@ -34,9 +37,9 @@ actor Agent {
     private var streamed: [String: ContinuousClock.Instant] = [:]
     private var listeners: [UUID: AsyncStream<Event>.Continuation] = [:]
 
-    init(model: Model, runtime: [String], image: String, folder: URL, address: String, projects: [URL], tell: @escaping @Sendable (AccountRequest) -> Void) throws {
-        self.address = address; self.tell = tell; host = ChatGPT.host(in: folder)
-        self.model = model; self.runtime = runtime; self.image = image; self.folder = folder
+    init(model: Model, machine: Machine, image: String, folder: URL, address: String, projects: [URL], vault: Vault? = nil, tell: @escaping @Sendable (AccountRequest) -> Void) throws {
+        self.address = address; self.tell = tell; self.vault = vault; github = vault?.github; host = ChatGPT.host(in: folder)
+        self.model = model; self.machine = machine; self.image = image; self.folder = folder
         names = projects.map(\.lastPathComponent)
         self.projects = Dictionary(uniqueKeysWithValues: zip(names, projects))
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
@@ -46,7 +49,7 @@ actor Agent {
             if record.thread.isBusy {
                 record.thread.status = .asleep; record.thread.activity = ""
                 record.thread.log.append(Entry(.note("The agent restarted, so he stopped here.")))
-                let orb = Orb(runtime: runtime, image: image, name: "dominion-\(record.thread.id)")
+                let orb = Orb(machine: machine, image: image, name: "dominion-\(record.thread.id)")
                 Task { await orb.sleep() }
             }
             records[record.thread.id] = record
@@ -64,7 +67,12 @@ actor Agent {
         self.projects = Dictionary(uniqueKeysWithValues: zip(names, projects))
         announce()
     }
-    func use(_ key: String?, for account: Account) { model.keys[account] = key; announce(); tell(AccountRequest(account: account, key: key)) }
+    func use(_ key: String?, for account: Account) {
+        model.keys[account] = key
+        try? vault?.write("accounts", JSONEncoder().encode(model.keys))
+        announce(); tell(AccountRequest(account: account, key: key))
+    }
+    var hosted: Bool { vault != nil }
     func key(for account: Account) -> String? { model.keys[account] }
     private var chatGPT: ChatGPT? { model.keys[.chatgpt].flatMap(ChatGPT.init) }
     // A ChatGPT sign-in works for an hour. Each renewal ends the last one, so only one may run.
@@ -79,11 +87,63 @@ actor Agent {
                 if chatGPT?.refresh == old.refresh { use(nil, for: .chatgpt) }
                 throw Failure(title: "ChatGPT signed you out.", detail: "Connect your ChatGPT plan again, or choose another account from this thread’s menu.")
             } catch {
-                if old.expires < .now + 30 { throw Failure(title: "OpenAI cannot be reached.", detail: "Check this Mac’s internet connection.") }
+                if old.expires < .now + 30 { throw Failure(title: "OpenAI cannot be reached.", detail: "Check the internet connection.") }
             }
         }
         renewal = task
         try await task.value
+    }
+    // MARK: Projects from GitHub, when there is no Mac to choose folders on
+
+    func connect(github token: String?) async throws {
+        guard let vault else { throw Refusal(text: "Projects on a Mac use the Mac’s own Git.") }
+        let new = if let token { try await GitHub.connect(token) } else { nil as GitHub? }
+        try vault.write("github", new.map { try JSONEncoder().encode($0) })
+        github = new
+        announce()
+    }
+    func repositories() async throws -> [String] {
+        guard let github else { throw Refusal(text: "Connect GitHub first.") }
+        return try await github.repositories()
+    }
+    func change(_ request: ProjectRequest) async throws {
+        guard let vault, let github else { throw Refusal(text: "Connect GitHub first.") }
+        let parts = request.repository.split(separator: "/", omittingEmptySubsequences: false).map(String.init), safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.hasPrefix("-") && $0.unicodeScalars.allSatisfy(safe.contains) }) else { throw Refusal(text: "That is not a GitHub repository.") }
+        let name = parts[1], place = vault.folder.appending(path: "projects/\(name)")
+        if !request.add {
+            guard !records.values.contains(where: { $0.thread.project == name && $0.thread.isBusy }) else { throw Refusal(text: "He is working on \(name). Stop him first.") }
+            try? FileManager.default.removeItem(at: place)
+            names.removeAll { $0 == name }; projects[name] = nil
+            return announce()
+        }
+        guard projects[name] == nil else { throw Refusal(text: "There is already a project called \(name).") }
+        try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let new = place.deletingLastPathComponent().appending(path: ".\(name)") // no project starts with a dot
+        try? FileManager.default.removeItem(at: new)
+        defer { try? FileManager.default.removeItem(at: new) }
+        let made = try await execute(["git", "clone", "-q", "--bare", GitHub.address(request.repository), new.path], environment: gitEnvironment)
+        guard made.code == 0 else { throw Refusal(text: "\(request.repository) could not be copied from GitHub. \(made.errors.lastLines)") }
+        for (key, value) in ["user.name": github.name, "user.email": github.email] { _ = try await execute(["git", "-C", new.path, "config", key, value]) }
+        guard projects[name] == nil else { return } // added twice at once
+        try FileManager.default.moveItem(at: new, to: place)
+        names.append(name); projects[name] = place
+        announce()
+    }
+    private var gitEnvironment: [String: String] {
+        ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 }.merging(github?.environment ?? [:]) { $1 } // nobody is there to type a password
+    }
+
+    // His work does not count as use of this Sprite, so without this Fly.io would suspend him once the phone goes away
+    private func stayAwake() {
+        guard hosted, holding == nil else { return }
+        holding = Task {
+            while records.values.contains(where: \.thread.isBusy) {
+                _ = try? await execute(["sprite-env", "keep-awake", "--for", "3m"])
+                try? await Task.sleep(for: .seconds(60))
+            }
+            holding = nil
+        }
     }
     private func announce() { for listener in listeners.values { listener.yield(.all(snapshot())) } }
     // Puts every orb to sleep, so none keeps running after the agent
@@ -103,7 +163,7 @@ actor Agent {
         listener.onTermination = { _ in Task { await self.drop(id) } }
         return stream
     }
-    func snapshot() -> Snapshot { Snapshot(projects: names, threads: order.compactMap { records[$0]?.thread }, accounts: Account.allCases.filter { model.keys[$0] != nil }, host: host) }
+    func snapshot() -> Snapshot { Snapshot(projects: names, threads: order.compactMap { records[$0]?.thread }, accounts: Account.allCases.filter { model.keys[$0] != nil }, host: host, cloud: hosted ? Cloud(github: github?.login) : nil) }
 
     func start(_ request: NewThreadRequest) throws {
         guard projects[request.project] != nil else { throw Refusal(text: "There is no project called \(request.project).") }
@@ -241,6 +301,7 @@ actor Agent {
 
     private func run(_ id: String) {
         change(id) { $0.status = .waking; $0.activity = "Starting the orb"; $0.shipped = nil }
+        stayAwake()
         let before = runs[id]
         runs[id] = Task {
             await before?.value // the last run may still be putting its orb to sleep
@@ -439,8 +500,7 @@ actor Agent {
     // MARK: The remote, reached with the user's own Git on the Mac
 
     private func git(_ project: URL, _ arguments: String...) async throws -> Output {
-        // Nobody is there to type a password
-        try await execute(["git", "-C", project.path] + arguments, environment: ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { $1 })
+        try await execute(["git", "-C", project.path] + arguments, environment: gitEnvironment)
     }
     private func fetch(_ id: String, _ orb: Orb) async throws -> (text: String, failed: Bool, entry: Entry.Kind?) {
         guard let name = records[id]?.thread.project, let project = projects[name] else { throw Failure(title: "This project is not open.", detail: "") }
@@ -477,7 +537,7 @@ actor Agent {
     }
 
     private func prepare(_ id: String, _ orb: Orb) async throws {
-        guard let record = records[id], let project = projects[record.thread.project] else { throw Failure(title: "This project is not open.", detail: "Add its folder to the agent, then try again.") }
+        guard let record = records[id], let project = projects[record.thread.project] else { throw Failure(title: "This project is not open.", detail: "Add it again, then try again.") }
         try await orb.startService()
         if !record.unmade {
             try await orb.wake()
@@ -506,6 +566,11 @@ actor Agent {
     }
 
     private func latest(of project: URL) async throws -> (commit: String, code: Data) {
+        if hosted { // nobody commits here, so the newest commit is the one on GitHub
+            let branch = try await git(project, "symbolic-ref", "HEAD").text.trimmingCharacters(in: .newlines)
+            let fetched = try await git(project, "fetch", "-q", "--no-tags", "origin", "+HEAD:" + branch)
+            guard fetched.code == 0 else { throw Failure(title: "GitHub did not answer for this project.", detail: fetched.errors.lastLines) }
+        }
         let head = try await execute(["git", "-C", project.path, "rev-parse", "HEAD"])
         guard head.code == 0 else { throw Failure(title: "This project has no commits yet.", detail: "He works on a copy of your last commit.") }
         let made = try await execute(["git", "-C", project.path, "bundle", "create", "-q", "-", "HEAD"])
@@ -622,7 +687,7 @@ actor Agent {
 
     // MARK: State
 
-    private func orb(_ id: String) -> Orb { Orb(runtime: runtime, image: image, name: "dominion-\(id)") }
+    private func orb(_ id: String) -> Orb { Orb(machine: machine, image: image, name: "dominion-\(id)") }
     private func files(_ id: String) -> URL { folder.appending(path: id) }
     private func bundle(_ id: String) -> URL { folder.appending(path: id + ".bundle") }
     private func change(_ id: String, _ edit: (inout AgentThread) -> Void) {

@@ -3,10 +3,12 @@ import Hummingbird
 
 let usage = """
     Usage: dominion-agent [--host 127.0.0.1] [--port 4242] <project folder>...
+           dominion-agent --cloud [--port 8080]   on Fly.io, with accounts and projects added from the app
 
     ANTHROPIC_API_KEY   one of these three is required, unless your Claude Code is signed in with a plan
     OPENAI_API_KEY
     OPENROUTER_API_KEY
+    SPRITES_TOKEN       runs orbs as Sprites on Fly.io instead of in containers
     DOMINION_CLAUDE     where Claude Code is, if not in a usual place
     DOMINION_IMAGE      the image orbs start from (default docker.io/library/node:24)
     DOMINION_CONTAINER  the container command (default "container"; "docker container" also works)
@@ -14,7 +16,8 @@ let usage = """
 func say(_ message: String) { FileHandle.standardOutput.write(Data((message + "\n").utf8)) } // print holds text back when the output is a file
 func quit(_ message: String) -> Never { say(message); _exit(1) } // exit waits forever for a thread that is reading standard input
 
-var host = "127.0.0.1", port = 4242, projects: [URL] = []
+let cloud = CommandLine.arguments.contains("--cloud")
+var host = cloud ? "0.0.0.0" : "127.0.0.1", port = cloud ? 8080 : 4242, projects: [URL] = []
 let managed = CommandLine.arguments.contains("--app") // the Mac app runs the agent this way, and sends a Setup on standard input
 var words = CommandLine.arguments.dropFirst()
 while let word = words.popFirst() {
@@ -25,7 +28,7 @@ while let word = words.popFirst() {
     case "--port":
         guard let value = words.popFirst().flatMap(Int.init) else { quit(usage) }
         port = value
-    case "--app": break
+    case "--app", "--cloud": break
     case _ where word.hasPrefix("-"): quit(usage)
     default: projects.append(URL(filePath: word).standardizedFileURL)
     }
@@ -40,9 +43,9 @@ if managed {
     guard let setup = nextSetup() else { quit("The app sent no setup.") }
     (keys, projects) = setup
 }
-guard !projects.isEmpty else { quit(usage) }
-if !managed, (try? await ClaudeCode.check()) != nil { keys[.claude] = "on" }
-guard managed || !keys.isEmpty else { quit("Set ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY first.\n\n" + usage) }
+guard cloud || !projects.isEmpty else { quit(usage) }
+if !managed, !cloud, (try? await ClaudeCode.check()) != nil { keys[.claude] = "on" }
+guard managed || cloud || !keys.isEmpty else { quit("Set ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY first.\n\n" + usage) }
 for project in projects where !managed && !FileManager.default.fileExists(atPath: project.appending(path: ".git").path) { quit("\(project.path) is not a Git repository.") }
 if Set(projects.map(\.lastPathComponent)).count != projects.count { quit("Two projects have the same folder name.") }
 
@@ -54,7 +57,7 @@ try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: 
 let lock = open(folder.appending(path: "lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
 let patience = ContinuousClock.now + .seconds(10)
 while flock(lock, LOCK_EX | LOCK_NB) != 0 {
-    if ContinuousClock.now > patience { quit("Another Dominion agent is running on this Mac.") }
+    if ContinuousClock.now > patience { quit("Another Dominion agent is running here.") }
     try await Task.sleep(for: .milliseconds(250))
 }
 let codeFile = folder.appending(path: "code")
@@ -67,11 +70,16 @@ if let saved = try? String(contentsOf: codeFile, encoding: .utf8), !saved.isEmpt
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: codeFile.path)
 }
 
+let vault = cloud ? Vault(folder: folder) : nil
+if let vault {
+    keys = vault.accounts
+    projects = ((try? FileManager.default.contentsOfDirectory(at: folder.appending(path: "projects"), includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+}
 let agent = try Agent(
     model: Model(keys: keys),
-    runtime: (environment["DOMINION_CONTAINER"] ?? "container").split(separator: " ").map(String.init),
+    machine: environment["SPRITES_TOKEN"].map { .fly(Sprites(token: $0)) } ?? .local((environment["DOMINION_CONTAINER"] ?? "container").split(separator: " ").map(String.init)),
     image: environment["DOMINION_IMAGE"] ?? "docker.io/library/node:24",
-    folder: folder, address: "http://\(host):\(port)", projects: projects,
+    folder: folder, address: "http://\(host):\(port)", projects: projects, vault: vault,
     tell: { change in if managed { say(String(decoding: (try? JSONEncoder().encode(change)) ?? Data(), as: UTF8.self)) } }) // the app keeps it in the keychain
 
 // Attached files arrive inside the request, so it can be larger than usual
@@ -132,8 +140,19 @@ func routes() -> Router<Context> {
         guard let data = await agent.file(try context.parameters.require("name"), in: try context.parameters.require("id")) else { throw HTTPError(.notFound) }
         return ByteBuffer(bytes: data)
     }
+    router.post("github") { request, context in
+        try await agent.connect(github: request.decode(as: GitHubRequest.self, context: context).token)
+        return HTTPResponse.Status.accepted
+    }
+    router.get("repositories") { _, _ in Response(status: .ok, headers: [.contentType: "application/json"], body: .init(byteBuffer: ByteBuffer(bytes: try JSONEncoder().encode(await agent.repositories())))) }
+    router.post("projects") { request, context in
+        try await agent.change(request.decode(as: ProjectRequest.self, context: context))
+        return HTTPResponse.Status.accepted
+    }
     router.post("accounts") { request, context in
         let change = try await request.decode(as: AccountRequest.self, context: context), old = await agent.key(for: change.account)
+        // Claude Code would need the user to sign in on the Sprite itself
+        if cloud, change.account == .claude, change.key != nil { throw Agent.Refusal(text: "A Claude plan works only on your Mac for now. On Fly.io, use an API key or OpenRouter for Claude.") }
         if let key = change.key { try await change.account.check(key) }
         await agent.use(change.key, for: change.account)
         if change.key == nil, change.account == .chatgpt { try await old.flatMap(ChatGPT.init)?.revoke() }
@@ -175,6 +194,6 @@ if managed {
     try? await serve(host)
     quit("Another program is using port \(port) on this Mac.")
 }
-say("Dominion is ready at http://\(host):\(port)\nCode: \(code)")
-if host != "127.0.0.1" { say("Anyone on this network who has the code can use the agent, and plain HTTP does not hide it. Tailscale does.") }
+say("Dominion is ready at http://\(host):\(port)" + (cloud ? "" : "\nCode: \(code)")) // Fly.io keeps what a service prints
+if !cloud, host != "127.0.0.1" { say("Anyone on this network who has the code can use the agent, and plain HTTP does not hide it. Tailscale does.") }
 try await serve(host)

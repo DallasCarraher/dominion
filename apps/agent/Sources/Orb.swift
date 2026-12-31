@@ -45,16 +45,28 @@ func execute(_ command: [String], input: Data? = nil, environment: [String: Stri
     return Output(code: code, data: try Data(contentsOf: out), errors: String(decoding: try Data(contentsOf: err), as: UTF8.self))
 }
 
-// One container with its own copy of the repository. Nothing on the Mac is mounted into it, and Git on the Mac never
-// runs inside a folder the agent can write to: code goes in and comes out as a Git bundle.
+// Where orbs run
+enum Machine: Sendable {
+    case local([String]) // ["container"], or ["docker", "container"], which takes the same commands
+    case fly(Sprites)
+}
+
+// One container or Sprite with its own copy of the repository. Nothing on the agent's machine is mounted into it, and Git there
+// never runs inside a folder the agent can write to: code goes in and comes out as a Git bundle.
 struct Orb: Sendable {
-    let runtime: [String] // ["container"], or ["docker", "container"], which takes the same commands
+    let machine: Machine
     let image: String
     let name: String
 
     func create(from bundle: Data, branch: String, author: (name: String, email: String)) async throws {
-        let made = try await execute(runtime + ["run", "-d", "--name", name, "--memory", "4g", image, "sleep", "infinity"])
-        guard made.code == 0 else { throw Failure(title: "The orb did not start.", detail: made.errors.lastLines) }
+        switch machine {
+        case .local(let runtime):
+            let made = try await execute(runtime + ["run", "-d", "--name", name, "--memory", "4g", image, "sleep", "infinity"])
+            guard made.code == 0 else { throw Failure(title: "The orb did not start.", detail: made.errors.lastLines) }
+        case .fly(let sprites):
+            do { _ = try await sprites.call(.POST, "sprites", ["name": .string(name), "config": ["image_url": .string(image), "max_cpus": 4, "max_ram_gb": 4]]) }
+            catch let trouble as Sprites.Trouble { throw Failure("The orb did not start.", trouble) }
+        }
         try await must(#"""
             cat > /tmp/repo.bundle && git init -q /work && cd /work && git fetch -q /tmp/repo.bundle HEAD &&
             git checkout -q -b "$1" FETCH_HEAD && rm /tmp/repo.bundle && git config user.name "$2" && git config user.email "$3"
@@ -63,21 +75,26 @@ struct Orb: Sendable {
 
     // Apple's container service is off until something starts it, also after the Mac restarts. Docker looks after itself.
     func startService() async throws {
-        guard runtime == ["container"], try await execute(runtime + ["system", "status"]).code != 0 else { return }
+        guard case .local(let runtime) = machine, runtime == ["container"], try await execute(runtime + ["system", "status"]).code != 0 else { return }
         let started = try await execute(runtime + ["system", "start", "--enable-kernel-install"])
         guard started.code == 0 else { throw Failure(title: "Containers did not start on this Mac.", detail: started.errors.lastLines) }
     }
     func hasImage() async throws -> Bool {
-        guard runtime == ["container"] else { return true }
+        guard case .local(let runtime) = machine, runtime == ["container"] else { return true }
         return try await execute(runtime + ["image", "inspect", image]).code == 0
     }
     func pullImage() async throws {
+        guard case .local(let runtime) = machine else { return }
         let pulled = try await execute(runtime + ["image", "pull", "--progress", "none", "--arch", "arm64", image])
         guard pulled.code == 0 else { throw Failure(title: "The orb could not be downloaded.", detail: pulled.errors.lastLines) }
     }
 
     // Starts a sleeping orb, and tells a missing one apart from a container service that is off
     func wake() async throws {
+        guard case .local(let runtime) = machine else {
+            guard try await script("true", folder: "/").code == 0 else { throw Failure(title: "The orb did not wake.", detail: "") }
+            return
+        }
         if try await execute(runtime + ["exec", name, "true"]).code == 0 { return }
         let started = try await execute(runtime + ["start", name])
         if started.code == 0 { return }
@@ -87,12 +104,31 @@ struct Orb: Sendable {
         throw Failure(title: "The orb did not wake.", detail: started.errors.lastLines)
     }
 
-    func sleep() async { _ = try? await execute(runtime + ["stop", "-t", "1", name]) }
-    func remove() async { _ = try? await execute(runtime + ["rm", "-f", name]) }
+    func sleep() async {
+        switch machine {
+        case .local(let runtime): _ = try? await execute(runtime + ["stop", "-t", "1", name])
+        case .fly(let sprites): _ = try? await sprites.call(.POST, "sprites/\(name)/stop")
+        }
+    }
+    func remove() async {
+        switch machine {
+        case .local(let runtime): _ = try? await execute(runtime + ["rm", "-f", name])
+        case .fly(let sprites): _ = try? await sprites.call(.DELETE, "sprites/\(name)")
+        }
+    }
 
     // Arguments travel apart from the script, so a file name is never read as code
     func script(_ body: String, _ arguments: [String] = [], input: Data? = nil, folder: String = "/work") async throws -> Output {
-        try await execute(runtime + ["exec"] + (input == nil ? [] : ["-i"]) + ["-w", folder, name, "bash", "-c", body, "orb"] + arguments, input: input)
+        let command = ["bash", "-c", body, "orb"] + arguments
+        switch machine {
+        case .local(let runtime): return try await execute(runtime + ["exec"] + (input == nil ? [] : ["-i"]) + ["-w", folder, name] + command, input: input)
+        case .fly(let sprites):
+            do { return try await sprites.execute(command, on: name, folder: folder, input: input) }
+            catch let trouble as Sprites.Trouble {
+                if trouble.status == 404 { throw Failure(title: "This orb is gone and cannot be restarted.", detail: "", lost: true) }
+                throw Failure("The orb did not answer.", trouble)
+            }
+        }
     }
     @discardableResult
     func must(_ body: String, _ arguments: [String] = [], input: Data? = nil, folder: String = "/work", or title: String) async throws -> Output {
@@ -103,11 +139,22 @@ struct Orb: Sendable {
 
     // Output goes through a file, so a server left running in the background does not hold the command open
     func shell(_ command: String, seconds: Int) async throws -> Output {
-        try await script(#"""
-            f=$(mktemp); timeout -k 5 "$1" bash -c "$2" >"$f" 2>&1 </dev/null; code=$?; size=$(wc -c <"$f")
+        let show = #"""
+            size=$(wc -c <"$f")
             if [ "$size" -gt 30000 ]; then head -c 10000 "$f"; printf '\n[%s bytes left out]\n' $((size - 30000)); tail -c 20000 "$f"; else cat "$f"; fi
-            rm -f "$f"; exit $code
-            """#, [String(seconds), command])
+            rm -f "$f" "$f.code"; exit $code
+            """#
+        guard case .fly = machine else {
+            return try await script(#"f=$(mktemp); timeout -k 5 "$1" bash -c "$2" >"$f" 2>&1 </dev/null; code=$?; "# + show, [String(seconds), command])
+        }
+        // Fly.io ends a request after 10 minutes, so the command runs apart from it and each request waits for 9.
+        // A file name on standard error says it is not done yet.
+        let wait = #"for _ in $(seq 2700); do if [ -s "$f.code" ]; then code=$(cat "$f.code"); "# + show + #"; fi; sleep 0.2; done; echo "$f" >&2"#
+        var output = try await script(#"""
+            f=$(mktemp); setsid bash -c 'timeout -k 5 "$1" bash -c "$2" >"$3" 2>&1 </dev/null; echo $? >"$3.new"; mv "$3.new" "$3.code"' orb "$1" "$2" "$f" >/dev/null 2>&1 </dev/null &
+            """# + wait, [String(seconds), command])
+        while !output.errors.isEmpty { output = try await script("f=$1; " + wait, [output.errors.trimmingCharacters(in: .newlines)]) }
+        return output
     }
 
     func changes(since base: String) async throws -> [Edit] {

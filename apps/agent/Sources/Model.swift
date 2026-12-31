@@ -73,7 +73,7 @@ struct Model: Sendable {
             catch {
                 try Task.checkCancellation()
                 if attempt < 4 { try await Task.sleep(for: .seconds(attempt * 2)); continue }
-                throw Failure(title: "The model cannot be reached.", detail: "Check this Mac’s internet connection.")
+                throw Failure(title: "The model cannot be reached.", detail: "Check the internet connection.")
             }
             if response.status == .ok { return try await openAI ? Responses.read(response.body, account, used, text) : read(response.body, used, text) }
             let detail = try? JSONDecoder().decode(JSON.self, from: Data(try await response.body.collect(upTo: 1 << 20).readableBytesView))
