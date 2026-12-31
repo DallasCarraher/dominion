@@ -66,7 +66,7 @@ enum Responses {
     // Waiting does not help when a plan or a balance has run out
     static func limit(_ error: JSON?, _ account: Account) -> Failure? {
         switch error?["code"]?.string {
-        case "subscription_sharing_usage_limit_exceeded": Failure(title: "You reached a limit of your ChatGPT plan.", detail: "See Usage in ChatGPT’s settings, or choose another account from this thread’s menu.")
+        case "subscription_sharing_usage_limit_exceeded": Failure(title: "You reached a limit of your ChatGPT plan.", detail: "It is a limit of the plan, or one you set for Dominion. You can also choose another account from this thread’s menu.", limit: true)
         case "subscription_sharing_user_not_eligible": Failure(title: "This ChatGPT plan cannot be used here.", detail: "Choose another account from this thread’s menu.")
         case "insufficient_quota": Failure(title: "Your \(account.company) balance is too low.", detail: error?["message"]?.string ?? "")
         default: nil

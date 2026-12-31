@@ -18,7 +18,10 @@ nonisolated enum Status: String, Codable, Sendable {
     }
 }
 
-nonisolated struct Action: Codable, Hashable, Sendable { let id: String, label: String }
+nonisolated struct Action: Codable, Hashable, Sendable {
+    let id: String, label: String
+    static let usage = Action(id: "usage", label: "Manage usage") // the app opens ChatGPT's settings, and the agent never sees it
+}
 
 nonisolated struct Question: Codable, Sendable {
     let status: Status, title: String, detail: String, actions: [Action]

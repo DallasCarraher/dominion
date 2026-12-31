@@ -11,6 +11,7 @@ struct Conversation: View {
     @State private var reading = false // scrolled up, with the composer out of the way
     @State private var position = ScrollPosition(edge: .bottom)
     @State private var draft = Draft()
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         if let thread = service.thread(id) {
@@ -51,6 +52,7 @@ struct Conversation: View {
                             }
                             .scrollIndicators(.hidden).scrollClipDisabled()
                         }
+                        if thread.choice?.account == .chatgpt { PlanNote() }
                         Composer(draft: $draft, mode: thread.isBusy ? .busy : .idle, send: { service.reply(id, $0) }, stop: { service.stop(id) })
                     }
                 }
@@ -74,7 +76,7 @@ struct Conversation: View {
                 StatusCard(status: q.status, title: q.title, detail: q.detail, live: true) {
                     let buttons = ForEach(q.actions, id: \.self) { action in
                         let first = action == q.actions[0]
-                        Button { service.answer(id, action) } label: { Text(action.label).foregroundStyle(first ? Color.ground : .ink) }.glass(primary: first).controlSize(Metric.touch ? .regular : .large)
+                        Button { if action == .usage { openURL(Account.chatgpt.page) } else { service.answer(id, action) } } label: { Text(action.label).foregroundStyle(first ? Color.ground : .ink) }.glass(primary: first).controlSize(Metric.touch ? .regular : .large)
                     }
                     ViewThatFits(in: .horizontal) { HStack(spacing: 8) { buttons }; VStack(alignment: .leading, spacing: 8) { buttons } }.padding(.top, 10)
                 }
@@ -178,6 +180,7 @@ struct NewThread: View {
                     }
                 }
                 .font(.face(.sansMedium, 14)).lineLimit(1).menuStyle(.button).glass().buttonBorderShape(.capsule).controlSize(Metric.touch ? .regular : .large).menuIndicator(.hidden)
+                if choice?.account == .chatgpt { PlanNote() }
                 Composer(draft: $draft, mode: .new, blocked: choice == nil, send: { if let choice { opened(service.create(project, $0, choice)) } }, stop: {})
             }
         }

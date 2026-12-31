@@ -3,6 +3,7 @@ import Foundation
 struct Failure: Error {
     let title: String, detail: String
     var lost = false
+    var limit = false // of a ChatGPT plan, which the user can look at in ChatGPT
     static let dropped = Failure(title: "The connection to the model dropped.", detail: "Nothing he saved is lost.")
 }
 

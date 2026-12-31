@@ -263,7 +263,7 @@ actor Agent {
             let copy = saved.map { "The last saved copy is from \($0.formatted(date: .abbreviated, time: .shortened)). Anything after that is gone, and this conversation is safe." }
                 ?? "Nothing was saved from it yet, so he starts over from your repository. This conversation is safe."
             thread.log.append(Entry(.question(Question(status: thread.status, title: failure.title, detail: failure.lost ? copy : failure.detail,
-                                                       actions: [failure.lost ? Action(id: "restore", label: "Start a new orb") : Action(id: "retry", label: "Try again")]))))
+                                                       actions: failure.lost ? [Action(id: "restore", label: "Start a new orb")] : (failure.limit ? [Action.usage] : []) + [Action(id: "retry", label: "Try again")]))))
         }
     }
 

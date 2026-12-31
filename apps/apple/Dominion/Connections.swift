@@ -108,8 +108,32 @@ struct AccountSheet: View {
     @State private var busy = false
     @State private var trouble: String?
     @State private var pasting = false
+    @AppStorage("welcomedChatGPT") private var welcomed = false
+    @State private var welcome = false
 
     var body: some View {
+        Group { if welcome { greeting } else { form } }
+            .font(.face(.sans, 15)).controlSize(.large).buttonBorderShape(.capsule).padding(24).padding(.top, Metric.touch ? 10 : 0)
+            .frame(width: Metric.touch ? nil : 380).background(Color.ground)
+            .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            #if os(macOS)
+            .overlay(alignment: .topTrailing) { Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).keyboardShortcut(.cancelAction).padding(14) }
+            #endif
+    }
+    // OpenAI asks apps to say this once, after the first sign-in
+    private var greeting: some View {
+        VStack(spacing: 14) {
+            Spacer(minLength: 0)
+            Image("ChatGPT").resizable().scaledToFit().frame(width: 44, height: 44).accessibilityHidden(true)
+            Text("You’re using your ChatGPT plan").font(.face(.serif, 26))
+            Text("When you choose ChatGPT plan for a thread, he uses what your plan includes. You can see and limit that in ChatGPT’s settings.").foregroundStyle(Color.muted)
+            Link("Manage usage", destination: account.page).foregroundStyle(Color.ink)
+            Spacer(minLength: 0)
+            Button { dismiss() } label: { Text("Got it").foregroundStyle(Color.ground).frame(maxWidth: .infinity) }.glass(primary: true)
+        }
+        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: !Metric.touch).frame(maxWidth: .infinity)
+    }
+    private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(account.name).font(.face(.serif, 26))
@@ -122,7 +146,14 @@ struct AccountSheet: View {
                 Text("Sign in to Claude Code first: open Terminal on your Mac and run \(Text("claude auth login").font(.face(.mono, 14)).foregroundStyle(Color.ink))").foregroundStyle(Color.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 Link(destination: account.page) { Text("Get Claude Code").frame(maxWidth: .infinity) }.foregroundStyle(Color.ink)
             } else if account == .chatgpt {
-                Button { signIn(fresh: false) } label: { wide(busy ? "Waiting for ChatGPT…" : "Continue with ChatGPT") }.glass(primary: true).disabled(busy)
+                Button { signIn(fresh: false) } label: { // OpenAI's own white button
+                    HStack(spacing: 8) {
+                        Image("ChatGPT").resizable().scaledToFit().frame(width: 21, height: 21)
+                        Text(busy ? "Waiting for ChatGPT…" : "Continue with ChatGPT").font(.face(.sansMedium, 16))
+                    }
+                    .foregroundStyle(.black).frame(maxWidth: .infinity).frame(height: Metric.touch ? 50 : 38).background(.white, in: .capsule).opacity(busy ? 0.6 : 1).contentShape(.capsule)
+                }
+                .buttonStyle(.plain).disabled(busy)
                 if ChatGPTLogin.known != nil { Button { signIn(fresh: true) } label: { Text("Use another account").frame(maxWidth: .infinity) }.glass().disabled(busy) }
                 Link(destination: account.page) { Text("Manage usage").frame(maxWidth: .infinity) }.foregroundStyle(Color.ink)
             } else if account == .openrouter && !pasting {
@@ -138,12 +169,6 @@ struct AccountSheet: View {
             if let trouble { Label(trouble, systemImage: "exclamationmark.circle").foregroundStyle(Color.rose).fixedSize(horizontal: false, vertical: true) }
             Spacer(minLength: 0)
         }
-        .font(.face(.sans, 15)).controlSize(.large).buttonBorderShape(.capsule).padding(24).padding(.top, Metric.touch ? 10 : 0)
-        .frame(width: Metric.touch ? nil : 380).background(Color.ground)
-        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-        #if os(macOS)
-        .overlay(alignment: .topTrailing) { Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).glass().buttonBorderShape(.circle).keyboardShortcut(.cancelAction).padding(14) }
-        #endif
     }
     private func wide(_ text: String) -> some View { Text(text).frame(maxWidth: .infinity).foregroundStyle(busy || (key.isEmpty && ([.anthropic, .openai].contains(account) || pasting)) ? Color.muted : .ground) }
 
@@ -151,11 +176,16 @@ struct AccountSheet: View {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty { run { try await save(key) } }
     }
-    private func signIn(fresh: Bool) { run { try await save(demo ? "demo" : ChatGPTLogin(host: host).run(in: browser, fresh: fresh)) } }
+    private func signIn(fresh: Bool) {
+        run {
+            try await save(demo ? "demo" : ChatGPTLogin(host: host).run(in: browser, fresh: fresh))
+            if !welcomed { welcomed = true; welcome = true }
+        }
+    }
     private func run(_ work: @escaping () async throws -> Void) {
         busy = true; trouble = nil
         Task {
-            do { try await work(); dismiss() }
+            do { try await work(); if !welcome { dismiss() } }
             catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {}
             catch { trouble = error.localizedDescription }
             busy = false
@@ -182,6 +212,19 @@ struct AccountSheet: View {
         struct Made: Decodable { let key: String }
         guard let made = try? JSONDecoder().decode(Made.self, from: await URLSession.shared.data(for: request).0) else { throw Account.Rejected(errorDescription: "OpenRouter did not return a key. Try again, or paste one.") }
         try await save(made.key)
+    }
+}
+
+// OpenAI asks for this near the message box while a ChatGPT plan pays
+struct PlanNote: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image("ChatGPT").resizable().scaledToFit().frame(width: 16, height: 16).accessibilityHidden(true)
+            Text("Using ChatGPT plan")
+            Spacer(minLength: 8)
+            Link("Manage usage", destination: Account.chatgpt.page).foregroundStyle(Color.ink)
+        }
+        .font(.face(.sans, 13)).foregroundStyle(Color.muted).padding(.horizontal, 8)
     }
 }
 
